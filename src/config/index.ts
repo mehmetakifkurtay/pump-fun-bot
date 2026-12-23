@@ -60,7 +60,7 @@ export const config = {
   // Pump.fun program addresses
   pump: {
     programId: '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P',
-    feeRecipient: 'CebN5WGQ4jvEPvsVU4EoHEpgzq1VV7AbCJ0dKB5CBCM9',
+    feeRecipient: 'CebN5WGQ4jvEPvsVU4EoHEpgzq1VV7AbCJodKB5CBCM9',
     eventAuthority: 'Ce6TQqeHC9p8KetsN6JsjHK7UTZk7nasjjnr7XxXp9F1',
     migrationAuthority: '39azUYFWPz3VHgKCf3VChUwbpURdCHRxjWVowf5jUJjg',
   },

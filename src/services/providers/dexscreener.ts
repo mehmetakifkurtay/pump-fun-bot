@@ -51,6 +51,25 @@ export interface DexScreenerTokenProfile {
 export class DexScreenerProvider {
   private lastRequestTime = 0;
   private readonly MIN_INTERVAL_MS = 1100; // ~60 req/min for profile endpoints
+  private consecutiveErrors = 0;
+  private backoffUntil = 0;
+
+  private isBackedOff(): boolean {
+    return Date.now() < this.backoffUntil;
+  }
+
+  private recordError(): void {
+    this.consecutiveErrors++;
+    const backoffMs = Math.min(60_000 * this.consecutiveErrors, 300_000);
+    this.backoffUntil = Date.now() + backoffMs;
+    if (this.consecutiveErrors <= 2) {
+      logger.warn({ backoffMs, errors: this.consecutiveErrors }, 'DexScreener errors — backing off');
+    }
+  }
+
+  private recordSuccess(): void {
+    this.consecutiveErrors = 0;
+  }
 
   private async throttle(): Promise<void> {
     const elapsed = Date.now() - this.lastRequestTime;
@@ -61,63 +80,73 @@ export class DexScreenerProvider {
   }
 
   async getTokenPairs(mintAddress: string): Promise<DexScreenerPair[]> {
+    if (this.isBackedOff()) return [];
     try {
       await this.throttle();
       const res = await fetch(`${BASE_URL}/tokens/v1/solana/${mintAddress}`);
       if (!res.ok) return [];
+      this.recordSuccess();
       const data = await res.json() as any;
       return Array.isArray(data) ? data : (data.pairs ?? []);
     } catch (err) {
-      logger.error({ err, mint: mintAddress }, 'DexScreener getTokenPairs failed');
+      this.recordError();
       return [];
     }
   }
 
   async searchToken(query: string): Promise<DexScreenerPair[]> {
+    if (this.isBackedOff()) return [];
     try {
       await this.throttle();
       const res = await fetch(`${BASE_URL}/latest/dex/search?q=${encodeURIComponent(query)}`);
       if (!res.ok) return [];
+      this.recordSuccess();
       const data = await res.json() as any;
       return data.pairs ?? [];
     } catch (err) {
-      logger.error({ err }, 'DexScreener search failed');
+      this.recordError();
       return [];
     }
   }
 
   async getLatestBoostedTokens(): Promise<DexScreenerBoost[]> {
+    if (this.isBackedOff()) return [];
     try {
       await this.throttle();
       const res = await fetch(`${BASE_URL}/token-boosts/latest/v1`);
       if (!res.ok) return [];
+      this.recordSuccess();
       return await res.json() as DexScreenerBoost[];
     } catch (err) {
-      logger.error({ err }, 'DexScreener getLatestBoosted failed');
+      this.recordError();
       return [];
     }
   }
 
   async getTopBoostedTokens(): Promise<DexScreenerBoost[]> {
+    if (this.isBackedOff()) return [];
     try {
       await this.throttle();
       const res = await fetch(`${BASE_URL}/token-boosts/top/v1`);
       if (!res.ok) return [];
+      this.recordSuccess();
       return await res.json() as DexScreenerBoost[];
     } catch (err) {
-      logger.error({ err }, 'DexScreener getTopBoosted failed');
+      this.recordError();
       return [];
     }
   }
 
   async getLatestTokenProfiles(): Promise<DexScreenerTokenProfile[]> {
+    if (this.isBackedOff()) return [];
     try {
       await this.throttle();
       const res = await fetch(`${BASE_URL}/token-profiles/latest/v1`);
       if (!res.ok) return [];
+      this.recordSuccess();
       return await res.json() as DexScreenerTokenProfile[];
     } catch (err) {
-      logger.error({ err }, 'DexScreener getLatestProfiles failed');
+      this.recordError();
       return [];
     }
   }

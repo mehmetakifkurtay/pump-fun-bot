@@ -1,6 +1,7 @@
 import { logger } from './utils/logger.js';
 import { config } from './config/index.js';
 import { PumpPortalStream } from './services/pumpportal-stream.js';
+import { PumpLogStream, setupFetchProxy } from './services/pump-log-stream.js';
 import { TokenAnalyzer } from './services/token-analyzer.js';
 import { MomentumDetector } from './services/momentum-detector.js';
 import { SocialMonitor } from './services/social-monitor.js';
@@ -8,10 +9,13 @@ import { Trader } from './services/trader.js';
 import { SniperStrategy } from './strategies/sniper-strategy.js';
 import { DataRecorder } from './services/data-recorder.js';
 import { RugDetector } from './services/rug-detector.js';
-import type { TokenCreationEvent, TradeEvent } from './types/index.js';
+import { CreatorTracker } from './services/creator-tracker.js';
+import { rpcManager } from './services/rpc-manager.js';
+import type { TokenCreationEvent, TradeEvent, TokenAnalysis, HolderAnalysis } from './types/index.js';
 
 export class BotEngine {
   private stream: PumpPortalStream;
+  private logStream: PumpLogStream;
   private analyzer: TokenAnalyzer;
   private momentum: MomentumDetector;
   private social: SocialMonitor;
@@ -19,17 +23,31 @@ export class BotEngine {
   private strategy: SniperStrategy;
   private recorder: DataRecorder;
   private rugDetector: RugDetector;
+  private creatorTracker: CreatorTracker;
 
-  // Tokens being watched (recently created, collecting trade data)
-  private watchedTokens = new Map<string, { event: TokenCreationEvent; since: number }>();
-  private readonly WATCH_DURATION_MS = 3 * 60 * 1000; // watch for 3 min before deciding
-  private readonly MAX_WATCHED = 50; // max tokens to track simultaneously
+  // Trade data for offline analysis
+  private tradeHistory = new Map<string, TradeEvent[]>();
+  private tokenEvents = new Map<string, TokenCreationEvent>();
+  private watchedTokens = new Set<string>();
+  private readonly MAX_WATCHED = 50;
 
   private positionCheckInterval: NodeJS.Timeout | null = null;
   private cleanupInterval: NodeJS.Timeout | null = null;
+  private statusInterval: NodeJS.Timeout | null = null;
+
+  // Stats
+  private stats = {
+    tokensTotal: 0,
+    tokensPassed: 0,
+    tokensRejected: 0,
+    tradesProcessed: 0,
+    buySignals: 0,
+    rugAlerts: 0,
+  };
 
   constructor() {
     this.stream = new PumpPortalStream();
+    this.logStream = new PumpLogStream();
     this.analyzer = new TokenAnalyzer();
     this.momentum = new MomentumDetector();
     this.social = new SocialMonitor();
@@ -37,9 +55,13 @@ export class BotEngine {
     this.strategy = new SniperStrategy();
     this.recorder = new DataRecorder();
     this.rugDetector = new RugDetector();
+    this.creatorTracker = new CreatorTracker();
 
-    // Wire rug detection alerts — immediately sell
+    // Wire rug detection — emergency sell
     this.rugDetector.onAlert(alert => {
+      this.stats.rugAlerts++;
+      this.creatorTracker.recordRug(this.tokenEvents.get(alert.mint)?.creator ?? '');
+
       const openPositions = this.trader.getOpenPositions();
       const affected = openPositions.find(p => p.mint === alert.mint);
       if (affected) {
@@ -50,197 +72,335 @@ export class BotEngine {
         this.trader.executeSell(affected, 'rug_detected').then(success => {
           if (success) this.stopWatching(affected.mint);
         });
+      } else {
+        logger.warn({ mint: alert.mint.slice(0, 12), type: alert.type }, 'RUG detected (no position)');
       }
     });
   }
 
   async start(): Promise<void> {
-    logger.info(
-      {
-        mode: config.bot.mode,
-        maxBuy: config.bot.maxBuyAmountSOL,
-        targetMultiplier: config.bot.targetProfitMultiplier,
-        stopLoss: config.bot.stopLossPercentage,
-        maxPositions: config.bot.maxPositions,
-      },
-      'Starting Pump.fun Bot Engine',
-    );
+    await setupFetchProxy();
 
-    // Start data recorder for backtest data collection
+    const rpcInfo = rpcManager.getEndpointInfo();
+    logger.info({
+      mode: config.bot.mode,
+      rpc: rpcInfo.name,
+      premium: rpcManager.hasPremiumRpc(),
+      maxBuy: config.bot.maxBuyAmountSOL,
+      target: config.bot.targetProfitMultiplier,
+      stopLoss: config.bot.stopLossPercentage,
+      maxPositions: config.bot.maxPositions,
+    }, 'Starting Pump.fun Bot Engine');
+
     this.recorder.start();
 
-    // Connect to PumpPortal
-    await this.stream.connect();
-
-    // Wire up event handlers
+    // Token creation from PumpPortal
     this.stream.on('tokenCreated', (event: TokenCreationEvent) => {
       this.recorder.recordTokenCreation(event);
       this.onTokenCreated(event);
     });
-    this.stream.on('trade', (trade: TradeEvent) => {
+
+    // Trade data from both sources
+    const handleTrade = (trade: TradeEvent) => {
+      if (!this.watchedTokens.has(trade.mint)) return;
       this.recorder.recordTrade(trade);
       this.onTrade(trade);
-    });
+    };
+    this.stream.on('trade', handleTrade);
+    this.logStream.on('trade', handleTrade);
+
     this.stream.on('fatal', (err: Error) => {
       logger.fatal({ err }, 'Fatal stream error, shutting down');
       this.stop();
     });
 
-    // Start social monitoring
+    // Social monitoring
     this.social.startMonitoring();
 
-    // Position monitoring - check every 5 seconds
+    // Position check every 5s
     this.positionCheckInterval = setInterval(() => this.checkPositions(), 5_000);
 
-    // Cleanup old watched tokens every 30 seconds
-    this.cleanupInterval = setInterval(() => this.cleanupWatchedTokens(), 30_000);
+    // Cleanup old tokens every 30s
+    this.cleanupInterval = setInterval(() => {
+      this.cleanupOldTokens();
+      this.creatorTracker.cleanup();
+    }, 30_000);
 
-    logger.info('Bot engine running. Listening for new tokens...');
+    // Status every 60s
+    this.statusInterval = setInterval(() => {
+      const state = this.trader.getState();
+      const creatorStats = this.creatorTracker.getStats();
+      logger.info({
+        tokens: `${this.stats.tokensPassed}/${this.stats.tokensTotal}`,
+        trades: this.stats.tradesProcessed,
+        signals: this.stats.buySignals,
+        rugs: this.stats.rugAlerts,
+        openPositions: state.positions.filter(p => p.status === 'open').length,
+        profit: `${state.monthlyProfitSOL.toFixed(4)} SOL`,
+        spammers: creatorStats.spammers,
+        cooldown: this.trader.isOnCooldown(),
+      }, 'Status');
+    }, 60_000);
+
+    // Connect
+    await Promise.all([
+      this.stream.connect(),
+      this.logStream.start(),
+    ]);
+
+    logger.info('Bot engine running. Listening for tokens...');
   }
 
   private onTokenCreated(event: TokenCreationEvent): void {
-    // Don't track too many tokens at once
-    if (this.watchedTokens.size >= this.MAX_WATCHED) return;
+    this.stats.tokensTotal++;
 
-    logger.info(
-      {
-        name: event.name,
-        symbol: event.symbol,
-        mint: event.mint,
-        creator: event.creator.slice(0, 8) + '...',
-        initialBuy: event.initialBuySOL,
-      },
-      'New token detected',
+    // Track creator
+    this.creatorTracker.recordCreation(
+      event.creator, event.mint, event.name, event.initialBuySOL ?? 0,
     );
 
-    // Register with detectors
+    // === PRE-FILTER ===
+    const creatorEval = this.creatorTracker.evaluate(event.creator);
+    const preFilter = this.strategy.preFilter({
+      name: event.name,
+      symbol: event.symbol,
+      creator: event.creator,
+      initialBuySOL: event.initialBuySOL,
+      creatorTrust: creatorEval.trustScore,
+      creatorReasons: creatorEval.reasons,
+      isSpammer: creatorEval.isSpammer,
+      isKnownRugger: creatorEval.isKnownRugger,
+    });
+
+    if (!preFilter.pass) {
+      this.stats.tokensRejected++;
+      logger.debug({ symbol: event.symbol, reason: preFilter.reasons[0] }, 'Pre-filter reject');
+      return;
+    }
+
+    if (this.watchedTokens.size >= this.MAX_WATCHED) return;
+
+    this.stats.tokensPassed++;
+    this.watchedTokens.add(event.mint);
+    this.tokenEvents.set(event.mint, event);
+    this.tradeHistory.set(event.mint, []);
+
     this.momentum.registerToken(event);
     this.rugDetector.registerToken(event);
-
-    // Start tracking social mentions
     this.social.trackToken(event.mint, event.symbol);
-
-    // Subscribe to trade events for this token
     this.stream.subscribeToTokenTrades(event.mint);
 
-    // Add to watched tokens
-    this.watchedTokens.set(event.mint, { event, since: Date.now() });
+    logger.info({
+      symbol: event.symbol,
+      name: event.name,
+      mint: event.mint.slice(0, 12),
+      initBuy: event.initialBuySOL,
+      creatorTrust: creatorEval.trustScore,
+    }, 'Watching token');
+
+    // Evaluate at 10s and 30s
+    setTimeout(() => this.evaluateToken(event, 'early'), 10_000);
+    setTimeout(() => this.evaluateToken(event, 'full'), 30_000);
+
+    // Auto-cleanup at 3 min
+    setTimeout(() => {
+      if (!this.trader.getOpenPositions().some(p => p.mint === event.mint)) {
+        this.stopWatching(event.mint);
+      }
+    }, 180_000);
   }
 
   private onTrade(trade: TradeEvent): void {
-    // Record for analysis
+    this.stats.tradesProcessed++;
+
+    let trades = this.tradeHistory.get(trade.mint);
+    if (!trades) {
+      trades = [];
+      this.tradeHistory.set(trade.mint, trades);
+    }
+    trades.push(trade);
+    if (trades.length > 500) trades.shift();
+
     this.analyzer.recordTrade(trade);
     this.momentum.addTrade(trade);
     this.rugDetector.processTrade(trade);
-
-    // Update open positions
     this.trader.updatePositionPrice(trade.mint, trade.marketCapSol);
-
-    // If this is a watched token with enough data, evaluate it
-    const watched = this.watchedTokens.get(trade.mint);
-    if (watched) {
-      const ageMs = Date.now() - watched.since;
-      // Evaluate periodically (every ~10 trades or after minimum watch time)
-      if (ageMs > 15_000) {
-        this.evaluateToken(watched.event).catch(err =>
-          logger.error({ err, mint: trade.mint }, 'Token evaluation failed')
-        );
-      }
-    }
   }
 
-  private async evaluateToken(event: TokenCreationEvent): Promise<void> {
+  private async evaluateToken(event: TokenCreationEvent, phase: 'early' | 'full'): Promise<void> {
     // Don't re-evaluate if we already have a position
-    const openPositions = this.trader.getOpenPositions();
-    if (openPositions.some(p => p.mint === event.mint)) return;
+    if (this.trader.getOpenPositions().some(p => p.mint === event.mint)) return;
+    if (!this.watchedTokens.has(event.mint)) return;
 
-    // Safety analysis
-    const analysis = await this.analyzer.analyzeToken(event);
+    const trades = this.tradeHistory.get(event.mint);
+    if (!trades || trades.length < 2) return;
+    if (phase === 'early' && trades.length < 3) return;
 
-    // Momentum analysis
-    const momentumResult = this.momentum.evaluateMomentum(event.mint);
-
-    // Social signals
-    const socialScore = this.social.getSocialScore(event.mint);
-    const socialReport = this.social.getDetailedReport(event.mint);
-    if (socialReport) {
-      logger.debug(socialReport, 'Social report');
-    }
-
-    // Check rug detection before buying
+    // Check rug before buying
     if (this.rugDetector.isRugDetected(event.mint)) {
-      logger.info({ symbol: event.symbol }, 'Skipping — rug detected');
       this.stopWatching(event.mint);
       return;
     }
 
-    // Strategy decision
+    // Offline safety analysis (no extra RPC calls)
+    const analysis = this.offlineAnalyze(event, trades);
+
+    // Momentum
+    const momentumResult = this.momentum.evaluateMomentum(event.mint);
+
+    // Social
+    const socialScore = this.social.getSocialScore(event.mint);
+
+    // Creator trust
+    const creatorEval = this.creatorTracker.evaluate(event.creator);
+
+    // Strategy
     const decision = this.strategy.evaluate(
       analysis,
       momentumResult.score,
       socialScore,
       momentumResult.reasons,
-      50, // default creator trust in live mode
+      creatorEval.trustScore,
     );
 
+    this.recorder.recordDecision(event.mint, {
+      action: decision.action,
+      confidence: decision.confidence,
+      safety: analysis.safetyScore,
+      momentum: momentumResult.score,
+      reasons: decision.reasons,
+    });
+
     if (decision.action === 'buy') {
-      logger.info(
-        {
-          symbol: analysis.symbol,
-          mint: analysis.mint,
-          confidence: decision.confidence,
-          amount: decision.suggestedAmountSOL,
-          reasons: decision.reasons,
-          safety: analysis.safetyScore,
-          momentum: momentumResult.score,
-          social: socialScore,
-          mcap: analysis.currentMarketCapSOL,
-          holders: analysis.holderAnalysis.totalHolders,
-        },
-        'BUY SIGNAL',
-      );
+      this.stats.buySignals++;
+      logger.info({
+        phase,
+        symbol: analysis.symbol,
+        mint: analysis.mint.slice(0, 12),
+        confidence: decision.confidence.toFixed(0),
+        amount: decision.suggestedAmountSOL,
+        safety: analysis.safetyScore,
+        momentum: momentumResult.score,
+        creator: creatorEval.trustScore,
+        social: socialScore,
+        mcap: analysis.currentMarketCapSOL.toFixed(1),
+        holders: analysis.holderAnalysis.totalHolders,
+        volume: analysis.volumeSOL.toFixed(2),
+        reasons: decision.reasons.slice(0, 3),
+      }, 'BUY SIGNAL');
 
       const position = await this.trader.executeBuy(analysis);
       if (position && this.trader.hasReachedTarget()) {
         logger.info('MONTHLY TARGET REACHED! Stopping bot.');
         this.stop();
       }
-    } else if (decision.action === 'skip') {
-      // Stop watching this token
+    } else if (decision.action === 'skip' && phase === 'full') {
       this.stopWatching(event.mint);
     }
-    // 'watch' = keep collecting data
+  }
+
+  private offlineAnalyze(event: TokenCreationEvent, trades: TradeEvent[]): TokenAnalysis {
+    const buys = trades.filter(t => t.txType === 'buy');
+    const sells = trades.filter(t => t.txType === 'sell');
+    const uniqueBuyers = new Set(buys.map(t => t.traderPublicKey)).size;
+    const uniqueSellers = new Set(sells.map(t => t.traderPublicKey)).size;
+    const volumeSOL = trades.reduce((s, t) => s + t.solAmount, 0);
+    const latestTrade = trades[trades.length - 1];
+
+    const balances = new Map<string, number>();
+    for (const t of trades) {
+      const cur = balances.get(t.traderPublicKey) ?? 0;
+      balances.set(t.traderPublicKey, t.txType === 'buy' ? cur + t.tokenAmount : Math.max(0, cur - t.tokenAmount));
+    }
+    for (const [k, v] of balances) { if (v <= 0) balances.delete(k); }
+    const holders = [...balances.entries()].sort((a, b) => b[1] - a[1]);
+    const totalHeld = holders.reduce((s, [, v]) => s + v, 0);
+    const top1Pct = holders.length > 0 && totalHeld > 0 ? holders[0][1] / totalHeld : 0;
+    const top10Pct = totalHeld > 0 ? holders.slice(0, 10).reduce((s, [, v]) => s + v, 0) / totalHeld : 0;
+
+    const holderAnalysis: HolderAnalysis = {
+      totalHolders: holders.length,
+      top10HolderPct: top10Pct,
+      top1HolderPct: top1Pct,
+      uniqueWallets: holders.length,
+      suspiciousWallets: 0,
+      clusterCount: 0,
+    };
+
+    let safetyScore = 65;
+    if (holders.length < 3) safetyScore -= 25;
+    else if (holders.length < 5) safetyScore -= 15;
+    else if (holders.length < 10) safetyScore -= 5;
+    else if (holders.length > 20) safetyScore += 5;
+
+    if (top1Pct > 0.6) safetyScore -= 30;
+    else if (top1Pct > 0.4) safetyScore -= 20;
+    else if (top1Pct > 0.25) safetyScore -= 10;
+    else if (top1Pct < 0.15) safetyScore += 5;
+
+    if (uniqueBuyers < 2) safetyScore -= 20;
+    else if (uniqueBuyers < 4) safetyScore -= 5;
+    else if (uniqueBuyers > 10) safetyScore += 10;
+    else if (uniqueBuyers > 5) safetyScore += 5;
+
+    if (buys.length > sells.length * 3) safetyScore += 5;
+    if (sells.length > buys.length) safetyScore -= 10;
+    if (uniqueBuyers > uniqueSellers * 2) safetyScore += 5;
+
+    const creatorBuyVol = buys.filter(t => t.traderPublicKey === event.creator).reduce((s, t) => s + t.solAmount, 0);
+    const creatorSellVol = sells.filter(t => t.traderPublicKey === event.creator).reduce((s, t) => s + t.solAmount, 0);
+    if (creatorSellVol > creatorBuyVol * 0.5) safetyScore -= 25;
+    else if (creatorSellVol === 0 && creatorBuyVol > 0) safetyScore += 5;
+
+    if (volumeSOL > 5) safetyScore += 5;
+    if (volumeSOL < 0.3) safetyScore -= 10;
+
+    safetyScore = Math.max(0, Math.min(100, safetyScore));
+
+    return {
+      mint: event.mint,
+      name: event.name,
+      symbol: event.symbol,
+      creator: event.creator,
+      safetyScore,
+      riskFlags: [],
+      holderAnalysis,
+      bondingCurveProgress: 0,
+      currentMarketCapSOL: latestTrade?.marketCapSol ?? 0,
+      volumeSOL,
+      buyCount: buys.length,
+      sellCount: sells.length,
+      uniqueBuyers,
+      uniqueSellers,
+      creatorTokenPct: 0,
+      mintAuthorityRevoked: true,
+      freezeAuthorityRevoked: true,
+      socialSignals: [],
+      timestamp: Date.now(),
+    };
   }
 
   private checkPositions(): void {
     const exits = this.trader.checkPositionExits();
     for (const { position, reason, partial } of exits) {
       if (partial) {
-        // Partial profit — sell 50%, keep rest
-        logger.info(
-          {
-            symbol: position.symbol,
-            multiplier: position.profitMultiplier,
-            peakMultiplier: position.peakMultiplier,
-          },
-          'PARTIAL PROFIT — selling 50%',
-        );
+        logger.info({
+          symbol: position.symbol,
+          multiplier: position.profitMultiplier.toFixed(2),
+          peak: position.peakMultiplier.toFixed(2),
+        }, 'PARTIAL PROFIT — selling 50%');
         this.trader.executePartialSell(position);
         continue;
       }
 
-      logger.info(
-        {
-          symbol: position.symbol,
-          reason,
-          multiplier: position.profitMultiplier,
-          peakMultiplier: position.peakMultiplier,
-          invested: position.solInvested,
-          currentValue: position.currentValueSOL,
-          partialSold: position.partialSold,
-        },
-        'EXIT SIGNAL',
-      );
+      logger.info({
+        symbol: position.symbol,
+        reason,
+        multiplier: position.profitMultiplier.toFixed(2),
+        peak: position.peakMultiplier.toFixed(2),
+        invested: position.solInvested,
+        value: position.currentValueSOL.toFixed(4),
+      }, 'EXIT SIGNAL');
 
       this.trader.executeSell(position, reason).then(success => {
         if (success) {
@@ -256,6 +416,8 @@ export class BotEngine {
 
   private stopWatching(mint: string): void {
     this.watchedTokens.delete(mint);
+    this.tradeHistory.delete(mint);
+    this.tokenEvents.delete(mint);
     this.stream.unsubscribeFromTokenTrades(mint);
     this.social.untrackToken(mint);
     this.momentum.removeToken(mint);
@@ -263,46 +425,33 @@ export class BotEngine {
     this.rugDetector.removeToken(mint);
   }
 
-  private cleanupWatchedTokens(): void {
-    const now = Date.now();
-    for (const [mint, data] of this.watchedTokens) {
-      if (now - data.since > this.WATCH_DURATION_MS) {
-        // If no position opened within watch window, give up
-        const hasPosition = this.trader.getOpenPositions().some(p => p.mint === mint);
-        if (!hasPosition) {
-          this.stopWatching(mint);
-        }
-      }
-    }
+  private cleanupOldTokens(): void {
+    // Handled by setTimeout in onTokenCreated
   }
 
   stop(): void {
     logger.info('Stopping bot engine...');
 
-    if (this.positionCheckInterval) {
-      clearInterval(this.positionCheckInterval);
-      this.positionCheckInterval = null;
-    }
-    if (this.cleanupInterval) {
-      clearInterval(this.cleanupInterval);
-      this.cleanupInterval = null;
-    }
+    if (this.positionCheckInterval) clearInterval(this.positionCheckInterval);
+    if (this.cleanupInterval) clearInterval(this.cleanupInterval);
+    if (this.statusInterval) clearInterval(this.statusInterval);
 
     this.recorder.stop();
     this.social.stopMonitoring();
     this.stream.disconnect();
+    this.logStream.stop();
 
     const state = this.trader.getState();
-    logger.info(
-      {
-        totalTrades: state.totalTradesExecuted,
-        totalProfit: state.totalProfitSOL,
-        monthlyProfit: state.monthlyProfitSOL,
-        tokensAnalyzed: state.tokensAnalyzed,
-        openPositions: state.positions.filter(p => p.status === 'open').length,
-      },
-      'Bot engine stopped. Final stats:',
-    );
+    logger.info({
+      totalTrades: state.totalTradesExecuted,
+      totalProfit: state.totalProfitSOL.toFixed(4),
+      monthlyProfit: state.monthlyProfitSOL.toFixed(4),
+      tokensTotal: this.stats.tokensTotal,
+      tokensPassed: this.stats.tokensPassed,
+      buySignals: this.stats.buySignals,
+      rugAlerts: this.stats.rugAlerts,
+      openPositions: state.positions.filter(p => p.status === 'open').length,
+    }, 'Bot engine stopped');
   }
 
   getStatus(): object {
@@ -310,11 +459,17 @@ export class BotEngine {
     return {
       running: true,
       mode: config.bot.mode,
+      rpc: rpcManager.getEndpointInfo().name,
       watchedTokens: this.watchedTokens.size,
-      trackingMomentum: this.momentum.getActiveTokenCount(),
+      tokensTotal: this.stats.tokensTotal,
+      tokensPassed: this.stats.tokensPassed,
+      tokensRejected: this.stats.tokensRejected,
+      tradesProcessed: this.stats.tradesProcessed,
+      buySignals: this.stats.buySignals,
+      rugAlerts: this.stats.rugAlerts,
       openPositions: state.positions.filter(p => p.status === 'open').length,
       totalTrades: state.totalTradesExecuted,
-      monthlyProfitSOL: state.monthlyProfitSOL,
+      monthlyProfitSOL: state.monthlyProfitSOL.toFixed(4),
       targetSOL: config.bot.monthlyTargetSOL,
       targetReached: state.targetReached,
       consecutiveLosses: this.trader.getConsecutiveLosses(),

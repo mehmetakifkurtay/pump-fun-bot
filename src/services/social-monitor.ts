@@ -140,8 +140,8 @@ export class SocialMonitor {
           }
         }
       }
-    } catch (err) {
-      logger.error({ err }, 'Failed to refresh boosted tokens');
+    } catch {
+      // Errors handled inside provider with backoff
     }
   }
 
