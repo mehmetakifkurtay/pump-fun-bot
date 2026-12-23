@@ -9,22 +9,85 @@ export interface StrategyDecision {
   suggestedAmountSOL?: number;
 }
 
+export interface PreFilterResult {
+  pass: boolean;
+  reasons: string[];
+}
+
 export class SniperStrategy {
-  /**
-   * Main decision engine: should we buy this token?
-   *
-   * Combines safety score, momentum score, and social signals
-   * into a single buy/skip/watch decision.
-   */
+
+  // ─── Tier 1: Pre-filter on token creation (no trades needed) ───
+  preFilter(event: {
+    name: string;
+    symbol: string;
+    creator: string;
+    initialBuySOL?: number;
+    creatorTrust: number;
+    creatorReasons: string[];
+    isSpammer: boolean;
+    isKnownRugger: boolean;
+  }): PreFilterResult {
+    const reasons: string[] = [];
+
+    // Known rugger or spammer — instant reject
+    if (event.isKnownRugger) {
+      return { pass: false, reasons: ['Known rug deployer'] };
+    }
+    if (event.isSpammer) {
+      return { pass: false, reasons: ['Spam deployer (3+ tokens in 10min)'] };
+    }
+
+    // No name/symbol — spam
+    if (!event.name?.trim() || !event.symbol?.trim()) {
+      return { pass: false, reasons: ['No name or symbol'] };
+    }
+
+    // Initial buy too small — not committed creator
+    const initBuy = event.initialBuySOL ?? 0;
+    if (initBuy < 0.3) {
+      return { pass: false, reasons: [`Initial buy too low: ${initBuy.toFixed(2)} SOL (min 0.3)`] };
+    }
+
+    // Initial buy suspiciously large — likely insider with exit plan
+    if (initBuy > 30) {
+      return { pass: false, reasons: [`Initial buy too high: ${initBuy.toFixed(2)} SOL (max 30)`] };
+    }
+
+    // Creator trust too low
+    if (event.creatorTrust < 20) {
+      return { pass: false, reasons: [`Creator trust too low: ${event.creatorTrust}`, ...event.creatorReasons] };
+    }
+
+    // Spam name patterns
+    const name = event.name.toLowerCase();
+    const spamPatterns = [
+      /^test/i, /^aaa/i, /^asdf/i, /^qwer/i,
+      /flipto diptoo/i, // seen in live data as spam bot
+    ];
+    for (const p of spamPatterns) {
+      if (p.test(event.name)) {
+        return { pass: false, reasons: [`Spam name pattern: "${event.name}"`] };
+      }
+    }
+
+    // Passed pre-filters
+    if (initBuy >= 1) reasons.push(`Good initial buy: ${initBuy.toFixed(2)} SOL`);
+    if (event.creatorTrust > 40) reasons.push(`Creator trust: ${event.creatorTrust}`);
+
+    return { pass: true, reasons };
+  }
+
+  // ─── Tier 2: Full evaluation (after collecting trades) ─────────
   evaluate(
     analysis: TokenAnalysis,
     momentumScore: number,
     socialScore: number,
     momentumReasons: string[],
+    creatorTrust: number,
   ): StrategyDecision {
     const reasons: string[] = [];
 
-    // === HARD FILTERS (instant reject) ===
+    // === HARD FILTERS ===
 
     if (analysis.safetyScore < config.bot.minSafetyScore) {
       return {
@@ -34,108 +97,110 @@ export class SniperStrategy {
       };
     }
 
-    if (config.bot.requireMintRevoked && !analysis.mintAuthorityRevoked) {
-      return {
-        action: 'skip',
-        confidence: 100,
-        reasons: ['Mint authority not revoked'],
-      };
-    }
-
-    if (config.bot.requireFreezeRevoked && !analysis.freezeAuthorityRevoked) {
-      return {
-        action: 'skip',
-        confidence: 100,
-        reasons: ['Freeze authority not revoked'],
-      };
-    }
-
     if (analysis.riskFlags.includes('known_scam_deployer')) {
-      return {
-        action: 'skip',
-        confidence: 100,
-        reasons: ['Known scam deployer'],
-      };
+      return { action: 'skip', confidence: 100, reasons: ['Known scam deployer'] };
     }
 
     if (analysis.currentMarketCapSOL > config.bot.maxMarketCapSOL) {
-      return {
-        action: 'skip',
-        confidence: 90,
-        reasons: [`Market cap too high: ${analysis.currentMarketCapSOL.toFixed(1)} SOL`],
-      };
+      return { action: 'skip', confidence: 90, reasons: [`MCap too high: ${analysis.currentMarketCapSOL.toFixed(1)} SOL`] };
     }
 
     if (analysis.currentMarketCapSOL < config.bot.minMarketCapSOL) {
-      return {
-        action: 'watch',
-        confidence: 50,
-        reasons: [`Market cap too low: ${analysis.currentMarketCapSOL.toFixed(2)} SOL, watching`],
-      };
+      return { action: 'watch', confidence: 50, reasons: [`MCap too low: ${analysis.currentMarketCapSOL.toFixed(2)} SOL`] };
     }
 
-    // === SCORING ===
+    // Not enough unique buyers
+    if (analysis.uniqueBuyers < 3) {
+      return { action: 'watch', confidence: 40, reasons: [`Too few buyers: ${analysis.uniqueBuyers}`] };
+    }
 
-    // Weighted composite score
-    const weights = { safety: 0.30, momentum: 0.50, social: 0.20 };
+    // === SCORING (adjusted for no social data reality) ===
+
+    // When social is 0, redistribute weight to safety + momentum + creator
+    const hasSocial = socialScore > 0;
+    const weights = hasSocial
+      ? { safety: 0.25, momentum: 0.40, social: 0.15, creator: 0.20 }
+      : { safety: 0.30, momentum: 0.45, social: 0.00, creator: 0.25 };
+
     const compositeScore =
       analysis.safetyScore * weights.safety +
       momentumScore * weights.momentum +
-      socialScore * weights.social;
+      socialScore * weights.social +
+      creatorTrust * weights.creator;
 
-    reasons.push(`Composite: ${compositeScore.toFixed(0)}/100`);
-    reasons.push(`Safety: ${analysis.safetyScore}, Momentum: ${momentumScore}, Social: ${socialScore}`);
-    reasons.push(...momentumReasons);
+    reasons.push(`Score: ${compositeScore.toFixed(0)}/100 (S:${analysis.safetyScore} M:${momentumScore} C:${creatorTrust})`);
+    reasons.push(...momentumReasons.slice(0, 3));
+
+    // === BONUS/PENALTY ===
+
+    let adjusted = compositeScore;
+
+    // Volume bonus: high SOL volume = real interest
+    if (analysis.volumeSOL > 5) {
+      adjusted += 8;
+      reasons.push(`High volume: ${analysis.volumeSOL.toFixed(1)} SOL`);
+    } else if (analysis.volumeSOL > 2) {
+      adjusted += 4;
+    }
+
+    // Holder diversity bonus
+    if (analysis.holderAnalysis.totalHolders > 20) {
+      adjusted += 5;
+      reasons.push(`Good holder count: ${analysis.holderAnalysis.totalHolders}`);
+    }
+
+    // Whale concentration penalty
+    if (analysis.holderAnalysis.top1HolderPct > 0.4) {
+      adjusted -= 15;
+      reasons.push(`Top holder ${(analysis.holderAnalysis.top1HolderPct * 100).toFixed(0)}%`);
+    }
+
+    // Buy/sell ratio bonus
+    if (analysis.buyCount > 0 && analysis.sellCount === 0) {
+      adjusted += 5;
+      reasons.push('All buys, no sells');
+    } else if (analysis.buyCount > analysis.sellCount * 3) {
+      adjusted += 3;
+    }
+
+    adjusted = Math.max(0, Math.min(100, adjusted));
 
     // === DECISION ===
 
-    if (compositeScore >= 70) {
-      // Strong signal - buy with full size
-      const amount = this.calculatePositionSize(compositeScore, analysis.currentMarketCapSOL);
-      return {
-        action: 'buy',
-        confidence: compositeScore,
-        reasons,
-        suggestedAmountSOL: amount,
-      };
+    if (adjusted >= 65) {
+      const amount = this.calculatePositionSize(adjusted, analysis.currentMarketCapSOL);
+      return { action: 'buy', confidence: adjusted, reasons, suggestedAmountSOL: amount };
     }
 
-    if (compositeScore >= 50) {
-      // Decent signal - buy with reduced size
-      const amount = this.calculatePositionSize(compositeScore, analysis.currentMarketCapSOL) * 0.5;
+    if (adjusted >= 45) {
+      const amount = this.calculatePositionSize(adjusted, analysis.currentMarketCapSOL) * 0.5;
       return {
         action: 'buy',
-        confidence: compositeScore,
+        confidence: adjusted,
         reasons: [...reasons, 'Reduced position (medium confidence)'],
         suggestedAmountSOL: amount,
       };
     }
 
-    if (compositeScore >= 30) {
-      return {
-        action: 'watch',
-        confidence: compositeScore,
-        reasons: [...reasons, 'Watching for momentum improvement'],
-      };
+    if (adjusted >= 30) {
+      return { action: 'watch', confidence: adjusted, reasons: [...reasons, 'Watching'] };
     }
 
-    return {
-      action: 'skip',
-      confidence: 100 - compositeScore,
-      reasons: [...reasons, 'Score too low'],
-    };
+    return { action: 'skip', confidence: 100 - adjusted, reasons: [...reasons, 'Score too low'] };
   }
 
   private calculatePositionSize(confidence: number, marketCapSOL: number): number {
     let size = config.bot.maxBuyAmountSOL;
 
-    // Scale down for lower confidence
     if (confidence < 80) size *= 0.7;
     if (confidence < 60) size *= 0.5;
 
-    // Scale down for very low market cap (more volatile)
+    // Smaller position for very low mcap (more volatile)
     if (marketCapSOL < 2) size *= 0.5;
 
-    return Math.max(0.01, size);
+    // Larger position for sweet-spot mcap
+    if (marketCapSOL >= 5 && marketCapSOL <= 20) size *= 1.2;
+
+    return Math.max(0.01, Math.min(config.bot.maxBuyAmountSOL, size));
   }
 }

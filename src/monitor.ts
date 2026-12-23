@@ -3,30 +3,34 @@ import { PumpLogStream, setupFetchProxy } from './services/pump-log-stream.js';
 import { DataRecorder } from './services/data-recorder.js';
 import { MomentumDetector } from './services/momentum-detector.js';
 import { RugDetector } from './services/rug-detector.js';
+import { CreatorTracker } from './services/creator-tracker.js';
 import { SniperStrategy } from './strategies/sniper-strategy.js';
 import { rpcManager } from './services/rpc-manager.js';
 import { logger } from './utils/logger.js';
 import type { TokenCreationEvent, TradeEvent, TokenAnalysis, HolderAnalysis } from './types/index.js';
 
 async function main() {
-  // Setup proxy for Solana RPC fetch calls
   await setupFetchProxy();
 
   console.log('╔══════════════════════════════════════════════════════════╗');
-  console.log('║          PUMP.FUN BOT — MONITOR MODE (REAL DATA)        ║');
+  console.log('║          PUMP.FUN BOT — MONITOR MODE v2                 ║');
   console.log('╚══════════════════════════════════════════════════════════╝');
   console.log('');
-  // Show RPC status
   const rpcStatus = rpcManager.getStatus();
   const rpcInfo = rpcManager.getEndpointInfo();
-  console.log('  Trading yok, sadece izleme + veri kaydi + analiz');
   console.log('  Token creation: PumpPortal WebSocket');
   console.log(`  Trade data: ${rpcInfo.name} (${rpcManager.hasPremiumRpc() ? 'PREMIUM' : 'PUBLIC'}) ${rpcInfo.rateLimit} rps`);
   console.log('  RPC endpoints:');
   for (const ep of rpcStatus) {
     console.log(`    ${ep.healthy ? '+' : '-'} ${ep.name.padEnd(12)} ${ep.rateLimit} rps`);
   }
-  console.log('  Veriler ./data/recordings/ altina kaydedilir');
+  console.log('');
+  console.log('  FILTERS:');
+  console.log('    Pre-filter: initBuy 0.3-30 SOL, no spam, creator trust');
+  console.log('    Strategy: safety+momentum+creator composite scoring');
+  console.log('    Rug detect: dev dump, massive sell, price crash, drain');
+  console.log('    Creator tracking: spam/rug deployer memory');
+  console.log('');
   console.log('  Ctrl+C ile durdur');
   console.log('');
 
@@ -35,14 +39,19 @@ async function main() {
   const recorder = new DataRecorder();
   const momentum = new MomentumDetector();
   const rugDetector = new RugDetector();
+  const creatorTracker = new CreatorTracker();
   const strategy = new SniperStrategy();
 
   const tradeHistory = new Map<string, TradeEvent[]>();
   const tokenEvents = new Map<string, TokenCreationEvent>();
+  const watchedTokens = new Set<string>(); // tokens that passed pre-filter
 
   let tokenCount = 0;
+  let preFilterPassed = 0;
+  let preFilterRejected = 0;
   let tradeCount = 0;
   let buySignalCount = 0;
+  let watchSignalCount = 0;
   let rugAlertCount = 0;
   const startTime = Date.now();
 
@@ -53,23 +62,58 @@ async function main() {
     tokenCount++;
     recorder.recordTokenCreation(event);
 
+    // Track creator
+    creatorTracker.recordCreation(
+      event.creator, event.mint, event.name, event.initialBuySOL ?? 0
+    );
+
+    // === TIER 1: Pre-filter ===
+    const creatorEval = creatorTracker.evaluate(event.creator);
+    const preFilter = strategy.preFilter({
+      name: event.name,
+      symbol: event.symbol,
+      creator: event.creator,
+      initialBuySOL: event.initialBuySOL,
+      creatorTrust: creatorEval.trustScore,
+      creatorReasons: creatorEval.reasons,
+      isSpammer: creatorEval.isSpammer,
+      isKnownRugger: creatorEval.isKnownRugger,
+    });
+
+    if (!preFilter.pass) {
+      preFilterRejected++;
+      // Show rejected tokens dimmed (only first reason)
+      const reason = preFilter.reasons[0] ?? 'filtered';
+      console.log(
+        `  [#${tokenCount}] SKIP ${event.symbol || '???'} — ${reason}`
+      );
+      return;
+    }
+
+    preFilterPassed++;
+    watchedTokens.add(event.mint);
     tokenEvents.set(event.mint, event);
     tradeHistory.set(event.mint, []);
     momentum.registerToken(event);
     rugDetector.registerToken(event);
 
     console.log(
-      `\n[TOKEN #${tokenCount}] ${event.name} ($${event.symbol})` +
+      `\n  [TOKEN #${preFilterPassed}] ${event.name} ($${event.symbol})` +
       `  mint:${event.mint.slice(0, 12)}...` +
-      `  creator:${event.creator.slice(0, 8)}...` +
-      `  initBuy:${event.initialBuySOL?.toFixed(2) ?? '?'} SOL`
+      `  initBuy:${event.initialBuySOL?.toFixed(2) ?? '?'} SOL` +
+      `  creator_trust:${creatorEval.trustScore}`
     );
+    if (preFilter.reasons.length > 0) {
+      console.log(`    ${preFilter.reasons.join(' | ')}`);
+    }
 
-    // Evaluate token after collecting 15s of trade data
-    setTimeout(() => evaluateToken(event), 15_000);
+    // Evaluate at 10s (quick check) and 30s (full eval)
+    setTimeout(() => evaluateToken(event, 'early'), 10_000);
+    setTimeout(() => evaluateToken(event, 'full'), 30_000);
 
     // Cleanup after 3 minutes
     setTimeout(() => {
+      watchedTokens.delete(event.mint);
       tradeHistory.delete(event.mint);
       tokenEvents.delete(event.mint);
       momentum.removeToken(event.mint);
@@ -77,10 +121,10 @@ async function main() {
     }, 180_000);
   });
 
-  // --- Trade handler (shared between PumpPortal and RPC stream) ---
+  // --- Trade handler ---
   function handleTrade(trade: TradeEvent) {
-    // Only process trades for tokens we're watching
-    if (!tokenEvents.has(trade.mint) && !tradeHistory.has(trade.mint)) return;
+    // Only process trades for tokens that passed pre-filter
+    if (!watchedTokens.has(trade.mint)) return;
 
     tradeCount++;
     recorder.recordTrade(trade);
@@ -100,39 +144,44 @@ async function main() {
     if (alert) {
       rugAlertCount++;
       const event = tokenEvents.get(trade.mint);
+      creatorTracker.recordRug(event?.creator ?? '');
       console.log(
-        `\n  ⚠ RUG ALERT [${event?.symbol ?? trade.mint.slice(0, 8)}] ` +
-        `type:${alert.type} severity:${alert.severity}` +
+        `\n  ⚠ RUG [${event?.symbol ?? trade.mint.slice(0, 8)}] ` +
+        `${alert.type} (${alert.severity})` +
         `\n    ${alert.details}`
       );
     }
 
-    // Print significant trades (> 0.1 SOL or every 20th)
-    if (trade.solAmount > 0.1 || (trades && trades.length % 20 === 0)) {
-      const arrow = trade.txType === 'buy' ? '  BUY ' : '  SELL';
+    // Print significant trades (> 0.1 SOL or every 10th)
+    if (trade.solAmount > 0.1 || (trades.length % 10 === 0)) {
+      const arrow = trade.txType === 'buy' ? ' BUY ' : ' SELL';
       const event = tokenEvents.get(trade.mint);
-      const sym = event?.symbol ?? trade.mint.slice(0, 8);
+      const sym = (event?.symbol ?? trade.mint.slice(0, 8)).padEnd(10);
       console.log(
-        `  ${arrow} ${sym.padEnd(10)} ${trade.solAmount.toFixed(4)} SOL | ` +
-        `MCap: ${trade.marketCapSol.toFixed(2)} SOL | ` +
+        `    ${arrow} ${sym} ${trade.solAmount.toFixed(4)} SOL | ` +
+        `MCap: ${trade.marketCapSol.toFixed(1)} SOL | ` +
         `${trade.traderPublicKey.slice(0, 8)}...`
       );
     }
   }
 
-  // PumpPortal trades (if API key provided)
   stream.on('trade', handleTrade);
-
-  // Solana RPC trades (free, program log parsing)
   logStream.on('trade', handleTrade);
 
-  function evaluateToken(event: TokenCreationEvent) {
+  function evaluateToken(event: TokenCreationEvent, phase: 'early' | 'full') {
     const trades = tradeHistory.get(event.mint);
-    if (!trades || trades.length < 5) return;
+    if (!trades || trades.length < 2) return;
+
+    // Skip early eval if we have < 3 trades, wait for full
+    if (phase === 'early' && trades.length < 3) return;
 
     const analysis = offlineAnalyze(event, trades);
     const momentumResult = momentum.evaluateMomentum(event.mint);
-    const decision = strategy.evaluate(analysis, momentumResult.score, 0, momentumResult.reasons);
+    const creatorEval = creatorTracker.evaluate(event.creator);
+
+    const decision = strategy.evaluate(
+      analysis, momentumResult.score, 0, momentumResult.reasons, creatorEval.trustScore
+    );
 
     recorder.recordDecision(event.mint, {
       action: decision.action,
@@ -144,17 +193,31 @@ async function main() {
 
     if (decision.action === 'buy') {
       buySignalCount++;
+      const ageS = ((Date.now() - (event.timestamp || Date.now())) / 1000).toFixed(0);
       console.log(
         `\n  >>> BUY SIGNAL #${buySignalCount} [${event.symbol}] ` +
-        `conf:${(decision.confidence * 100).toFixed(0)}% ` +
-        `safety:${analysis.safetyScore} momentum:${momentumResult.score} ` +
-        `mcap:${analysis.currentMarketCapSOL.toFixed(2)} SOL ` +
-        `holders:${analysis.holderAnalysis.totalHolders} ` +
-        `buyers:${analysis.uniqueBuyers}`
+        `(${phase}) conf:${decision.confidence.toFixed(0)}% ` +
+        `age:${ageS}s`
       );
-      if (decision.reasons.length > 0) {
-        console.log(`      reasons: ${decision.reasons.join(', ')}`);
+      console.log(
+        `      safety:${analysis.safetyScore} momentum:${momentumResult.score} ` +
+        `creator:${creatorEval.trustScore} ` +
+        `mcap:${analysis.currentMarketCapSOL.toFixed(1)} SOL ` +
+        `holders:${analysis.holderAnalysis.totalHolders} ` +
+        `vol:${analysis.volumeSOL.toFixed(2)} SOL`
+      );
+      if (decision.suggestedAmountSOL) {
+        console.log(`      suggested: ${decision.suggestedAmountSOL.toFixed(3)} SOL`);
       }
+      if (decision.reasons.length > 0) {
+        console.log(`      ${decision.reasons.slice(0, 4).join(' | ')}`);
+      }
+    } else if (decision.action === 'watch' && phase === 'early') {
+      watchSignalCount++;
+      console.log(
+        `    ~ WATCH [${event.symbol}] score:${decision.confidence.toFixed(0)} ` +
+        `trades:${trades.length} — ${decision.reasons[0] ?? ''}`
+      );
     }
   }
 
@@ -166,6 +229,7 @@ async function main() {
     const volumeSOL = trades.reduce((s, t) => s + t.solAmount, 0);
     const latestTrade = trades[trades.length - 1];
 
+    // Build holder map
     const balances = new Map<string, number>();
     for (const t of trades) {
       const cur = balances.get(t.traderPublicKey) ?? 0;
@@ -187,19 +251,45 @@ async function main() {
       clusterCount: 0,
     };
 
-    let safetyScore = 70;
-    if (holders.length < 5) safetyScore -= 20;
-    else if (holders.length < 10) safetyScore -= 10;
-    if (top1Pct > 0.5) safetyScore -= 25;
-    else if (top1Pct > 0.3) safetyScore -= 15;
-    if (uniqueBuyers < 3) safetyScore -= 15;
-    if (buys.length > sells.length * 2) safetyScore += 5;
-    if (uniqueBuyers > uniqueSellers * 1.5) safetyScore += 5;
+    // Safety scoring (adjusted for Pump.fun bonding curve reality)
+    let safetyScore = 65; // start slightly lower — bonding curve tokens inherently risky
 
+    // Holder distribution
+    if (holders.length < 3) safetyScore -= 25;
+    else if (holders.length < 5) safetyScore -= 15;
+    else if (holders.length < 10) safetyScore -= 5;
+    else if (holders.length > 20) safetyScore += 5;
+
+    // Whale concentration
+    if (top1Pct > 0.6) safetyScore -= 30;
+    else if (top1Pct > 0.4) safetyScore -= 20;
+    else if (top1Pct > 0.25) safetyScore -= 10;
+    else if (top1Pct < 0.15) safetyScore += 5;
+
+    // Buyer diversity
+    if (uniqueBuyers < 2) safetyScore -= 20;
+    else if (uniqueBuyers < 4) safetyScore -= 5;
+    else if (uniqueBuyers > 10) safetyScore += 10;
+    else if (uniqueBuyers > 5) safetyScore += 5;
+
+    // Buy/sell ratio (healthy = mostly buys early on)
+    if (buys.length > sells.length * 3) safetyScore += 5;
+    if (sells.length > buys.length) safetyScore -= 10;
+
+    // Buyer > seller diversity
+    if (uniqueBuyers > uniqueSellers * 2) safetyScore += 5;
+
+    // Creator behavior
     const creatorBuyVol = buys.filter(t => t.traderPublicKey === event.creator).reduce((s, t) => s + t.solAmount, 0);
     const creatorSellVol = sells.filter(t => t.traderPublicKey === event.creator).reduce((s, t) => s + t.solAmount, 0);
     const creatorTokenPct = creatorBuyVol > 0 ? creatorSellVol / creatorBuyVol : 0;
-    if (creatorBuyVol > 0 && creatorSellVol > creatorBuyVol * 0.5) safetyScore -= 20;
+
+    if (creatorSellVol > creatorBuyVol * 0.5) safetyScore -= 25; // creator dumping
+    else if (creatorSellVol === 0 && creatorBuyVol > 0) safetyScore += 5; // creator holding
+
+    // Volume sanity
+    if (volumeSOL > 5) safetyScore += 5; // real interest
+    if (volumeSOL < 0.3) safetyScore -= 10; // ghost token
 
     safetyScore = Math.max(0, Math.min(100, safetyScore));
 
@@ -226,38 +316,42 @@ async function main() {
     };
   }
 
-  // Status report
+  // Status report every 30s
   setInterval(() => {
     const elapsed = ((Date.now() - startTime) / 1000 / 60).toFixed(1);
+    const creatorStats = creatorTracker.getStats();
     console.log(
-      `\n─── ${elapsed} min | ` +
-      `tokens:${tokenCount} trades:${tradeCount} ` +
-      `signals:${buySignalCount} rugs:${rugAlertCount} ` +
-      `${logStream.getMode()}:${logStream.tradeCount} ───`
+      `\n─── ${elapsed}min | ` +
+      `tokens:${tokenCount} passed:${preFilterPassed} rejected:${preFilterRejected} | ` +
+      `trades:${tradeCount} signals:${buySignalCount} watch:${watchSignalCount} rugs:${rugAlertCount} | ` +
+      `creators:${creatorStats.tracked} spammers:${creatorStats.spammers} ───`
     );
   }, 30_000);
+
+  // Cleanup creator tracker every 5 min
+  setInterval(() => creatorTracker.cleanup(), 300_000);
 
   process.on('SIGINT', () => {
     console.log('\n\nDurduruluyor...');
     recorder.stop();
     stream.disconnect();
     logStream.stop();
+    const creatorStats = creatorTracker.getStats();
     console.log(
-      `\nOzet: ${tokenCount} token, ${tradeCount} trade, ` +
-      `${buySignalCount} buy signal, ${rugAlertCount} rug alert`
+      `\nOzet: ${tokenCount} token (${preFilterPassed} passed, ${preFilterRejected} rejected)` +
+      `\n  ${tradeCount} trade, ${buySignalCount} buy signal, ${rugAlertCount} rug alert` +
+      `\n  Creators: ${creatorStats.tracked} tracked, ${creatorStats.spammers} spammers, ${creatorStats.ruggers} ruggers`
     );
     console.log(`Veriler kaydedildi: ./data/recordings/`);
     process.exit(0);
   });
 
-  // Start both streams
   console.log('Baglaniyor...');
   await Promise.all([
     stream.connect(),
     logStream.start(),
   ]);
-
-  console.log('Her iki stream de aktif!');
+  console.log('Aktif!\n');
 }
 
 main().catch(err => {

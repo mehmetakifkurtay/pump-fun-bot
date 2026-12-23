@@ -180,6 +180,7 @@ export class BotEngine {
       momentumResult.score,
       socialScore,
       momentumResult.reasons,
+      50, // default creator trust in live mode
     );
 
     if (decision.action === 'buy') {
