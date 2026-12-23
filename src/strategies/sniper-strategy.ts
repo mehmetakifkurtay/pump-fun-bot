@@ -141,28 +141,18 @@ export class SniperStrategy {
       reasons.push(`Good holder count: ${analysis.holderAnalysis.totalHolders}`);
     }
 
-    // Whale concentration penalty — strengthened
-    if (analysis.holderAnalysis.top1HolderPct > 0.6) {
-      adjusted -= 20;
-      reasons.push(`WARN: Top holder ${(analysis.holderAnalysis.top1HolderPct * 100).toFixed(0)}% — rug risk`);
-    } else if (analysis.holderAnalysis.top1HolderPct > 0.4) {
+    // Whale concentration penalty
+    if (analysis.holderAnalysis.top1HolderPct > 0.7) {
       adjusted -= 10;
       reasons.push(`Top holder ${(analysis.holderAnalysis.top1HolderPct * 100).toFixed(0)}%`);
     }
 
-    // MCap entry penalty — buying high = catching the top
-    if (analysis.currentMarketCapSOL > 80) {
-      adjusted -= 10;
-      reasons.push(`High MCap entry: ${analysis.currentMarketCapSOL.toFixed(0)} SOL`);
-    }
-
-    // Holder count bonus/penalty
-    if (analysis.holderAnalysis.totalHolders < 3) {
-      adjusted -= 10;
-      reasons.push(`Only ${analysis.holderAnalysis.totalHolders} holder(s) — no diversity`);
-    } else if (analysis.holderAnalysis.totalHolders >= 10) {
-      adjusted += 10;
+    // Holder diversity bonus
+    if (analysis.holderAnalysis.totalHolders >= 10) {
+      adjusted += 8;
       reasons.push(`Good holder diversity: ${analysis.holderAnalysis.totalHolders}`);
+    } else if (analysis.holderAnalysis.totalHolders >= 5) {
+      adjusted += 5;
     }
 
     // Buy/sell ratio — healthy market has some sells
@@ -177,12 +167,12 @@ export class SniperStrategy {
 
     // === DECISION ===
 
-    if (adjusted >= 70) {
+    if (adjusted >= 65) {
       const amount = this.calculatePositionSize(adjusted, analysis.currentMarketCapSOL);
       return { action: 'buy', confidence: adjusted, reasons, suggestedAmountSOL: amount };
     }
 
-    if (adjusted >= 55) {
+    if (adjusted >= 50) {
       const amount = this.calculatePositionSize(adjusted, analysis.currentMarketCapSOL) * 0.5;
       return {
         action: 'buy',

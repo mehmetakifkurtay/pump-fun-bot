@@ -298,16 +298,14 @@ export class BotEngine {
         return;
       }
 
-      // Require minimum holders before buying
+      // Require minimum holders AND unique buyers before buying
       if (analysis.holderAnalysis.totalHolders < 3) {
         logger.info({ symbol: analysis.symbol, holders: analysis.holderAnalysis.totalHolders }, 'Too few holders — skipping');
         return;
       }
-
-      // Check if any sells happened (tokens with 0 sells are suspicious — may be wash trading)
-      // Only apply after 45s when sells should have appeared if real
-      if (analysis.sellCount === 0 && trades.length > 5) {
-        logger.debug({ symbol: analysis.symbol }, 'No sells yet with 5+ trades — holding');
+      if (analysis.uniqueBuyers < 3) {
+        logger.info({ symbol: analysis.symbol, uniqueBuyers: analysis.uniqueBuyers }, 'Too few unique buyers — skipping');
+        return;
       }
 
       this.stats.buySignals++;
@@ -350,49 +348,44 @@ export class BotEngine {
       clusterCount: 0,
     };
 
-    let safetyScore = 40;
+    // Safety scoring: start neutral, penalize real danger signals
+    // Rug protection comes from: holder minimum (3), early eval block, rug detector
+    // Safety score drives composite — don't let it block everything
+    let safetyScore = 50;
 
-    // Holder count — critical for rug avoidance
-    if (holders.length >= 15) safetyScore += 20;
-    else if (holders.length >= 10) safetyScore += 15;
+    // Holder count — bonus for diversity, no penalty for few (normal for new tokens)
+    if (holders.length >= 10) safetyScore += 15;
     else if (holders.length >= 5) safetyScore += 10;
     else if (holders.length >= 3) safetyScore += 5;
-    else safetyScore -= 5; // 1-2 holders = risky
 
-    // Concentration — whale dominance = rug risk
-    if (top1Pct > 0.8) safetyScore -= 20;
-    else if (top1Pct > 0.6) safetyScore -= 10;
-    else if (top1Pct < 0.3) safetyScore += 15;
+    // Concentration — only penalize extreme whale dominance
+    if (top1Pct > 0.9) safetyScore -= 15;
+    else if (top1Pct > 0.7) safetyScore -= 5;
+    else if (top1Pct < 0.3) safetyScore += 10;
     else if (top1Pct < 0.5) safetyScore += 5;
 
-    // Buyer diversity — most important anti-rug signal
-    if (uniqueBuyers >= 8) safetyScore += 20;
-    else if (uniqueBuyers >= 5) safetyScore += 15;
+    // Buyer diversity bonus
+    if (uniqueBuyers >= 5) safetyScore += 15;
     else if (uniqueBuyers >= 3) safetyScore += 10;
     else if (uniqueBuyers >= 2) safetyScore += 5;
-    else safetyScore -= 5; // single buyer = likely wash trade
 
-    // Buy/sell ratio — healthy tokens have SOME sells (profit taking)
-    if (buys.length > 0 && sells.length === 0 && buys.length > 5) {
-      safetyScore -= 5; // all buys no sells with 5+ trades = suspicious (wash trading)
-    } else if (buys.length > sells.length * 3) {
+    // Buy/sell ratio
+    if (buys.length > sells.length * 3 && buys.length >= 3) {
       safetyScore += 5;
     } else if (sells.length > buys.length) {
-      safetyScore -= 15;
+      safetyScore -= 10;
     }
 
-    // Creator behavior — ANY creator selling is a red flag
+    // Creator behavior — THE critical rug signal
     const creatorBuyVol = buys.filter(t => t.traderPublicKey === event.creator).reduce((s, t) => s + t.solAmount, 0);
     const creatorSellVol = sells.filter(t => t.traderPublicKey === event.creator).reduce((s, t) => s + t.solAmount, 0);
-    if (creatorSellVol > 0) safetyScore -= 30; // any creator sell = major red flag
+    if (creatorSellVol > creatorBuyVol * 0.5) safetyScore -= 30;
+    else if (creatorSellVol > 0) safetyScore -= 15;
     else if (creatorBuyVol > 0) safetyScore += 5;
-
-    // MCap trajectory — buying at peak is dangerous
-    if (latestTrade && latestTrade.marketCapSol > 80) safetyScore -= 10;
 
     // Volume (organic interest)
     if (volumeSOL > 5) safetyScore += 10;
-    else if (volumeSOL > 2) safetyScore += 5;
+    else if (volumeSOL > 1) safetyScore += 5;
 
     safetyScore = Math.max(0, Math.min(100, safetyScore));
 
