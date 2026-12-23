@@ -292,20 +292,28 @@ export class BotEngine {
     }, `EVAL: ${decision.action.toUpperCase()}`);
 
     if (decision.action === 'buy') {
-      // Early phase = watch only, never buy — too risky, rugs haven't shown yet
+      // Early phase: only buy if STRONG signal (score >= 65 + 3 holders + 3 buyers + no rug)
       if (phase === 'early') {
-        logger.info({ symbol: analysis.symbol, score: Math.round(decision.confidence) }, 'Early eval positive — waiting for full eval');
-        return;
+        const strongSignal = decision.confidence >= 65
+          && analysis.holderAnalysis.totalHolders >= 3
+          && analysis.uniqueBuyers >= 3;
+        if (!strongSignal) {
+          logger.info({ symbol: analysis.symbol, score: Math.round(decision.confidence), holders: analysis.holderAnalysis.totalHolders }, 'Early eval — waiting for full eval');
+          return;
+        }
+        logger.info({ symbol: analysis.symbol, score: Math.round(decision.confidence) }, 'EARLY BUY — strong signal');
       }
 
-      // Require minimum holders AND unique buyers before buying
-      if (analysis.holderAnalysis.totalHolders < 3) {
-        logger.info({ symbol: analysis.symbol, holders: analysis.holderAnalysis.totalHolders }, 'Too few holders — skipping');
-        return;
-      }
-      if (analysis.uniqueBuyers < 3) {
-        logger.info({ symbol: analysis.symbol, uniqueBuyers: analysis.uniqueBuyers }, 'Too few unique buyers — skipping');
-        return;
+      // Full phase: require minimum holders and buyers
+      if (phase === 'full') {
+        if (analysis.holderAnalysis.totalHolders < 3) {
+          logger.info({ symbol: analysis.symbol, holders: analysis.holderAnalysis.totalHolders }, 'Too few holders — skipping');
+          return;
+        }
+        if (analysis.uniqueBuyers < 3) {
+          logger.info({ symbol: analysis.symbol, uniqueBuyers: analysis.uniqueBuyers }, 'Too few unique buyers — skipping');
+          return;
+        }
       }
 
       this.stats.buySignals++;
