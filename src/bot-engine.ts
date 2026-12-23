@@ -117,8 +117,8 @@ export class BotEngine {
     // Social monitoring
     this.social.startMonitoring();
 
-    // Position check every 5s
-    this.positionCheckInterval = setInterval(() => this.checkPositions(), 5_000);
+    // Position check every 2s (fast scalp exits)
+    this.positionCheckInterval = setInterval(() => this.checkPositions(), 2_000);
 
     // Cleanup old tokens every 30s
     this.cleanupInterval = setInterval(() => {
@@ -199,17 +199,17 @@ export class BotEngine {
       creatorTrust: creatorEval.trustScore,
     }, 'Watching token');
 
-    // Evaluate at 15s (watch only), 45s and 90s (can buy)
-    setTimeout(() => this.evaluateToken(event, 'early'), 15_000);
-    setTimeout(() => this.evaluateToken(event, 'full'), 45_000);
-    setTimeout(() => this.evaluateToken(event, 'full'), 90_000);
+    // Evaluate faster: 10s (early), 25s and 50s (full buy windows)
+    setTimeout(() => this.evaluateToken(event, 'early'), 10_000);
+    setTimeout(() => this.evaluateToken(event, 'full'), 25_000);
+    setTimeout(() => this.evaluateToken(event, 'full'), 50_000);
 
-    // Auto-cleanup at 3 min
+    // Auto-cleanup at 2 min (faster turnover)
     setTimeout(() => {
       if (!this.trader.getOpenPositions().some(p => p.mint === event.mint)) {
         this.stopWatching(event.mint);
       }
-    }, 180_000);
+    }, 120_000);
   }
 
   private onTrade(trade: TradeEvent): void {
@@ -227,6 +227,11 @@ export class BotEngine {
     this.momentum.addTrade(trade);
     this.rugDetector.processTrade(trade);
     this.trader.updatePositionPrice(trade.mint, trade.marketCapSol);
+
+    // Check exits on every trade (critical for fast-moving stop losses)
+    if (this.trader.getOpenPositions().some(p => p.mint === trade.mint)) {
+      this.checkPositions();
+    }
   }
 
   private async evaluateToken(event: TokenCreationEvent, phase: 'early' | 'full'): Promise<void> {
@@ -294,9 +299,9 @@ export class BotEngine {
     if (decision.action === 'buy') {
       // Early phase: only buy if STRONG signal (score >= 65 + 3 holders + 3 buyers + no rug)
       if (phase === 'early') {
-        const strongSignal = decision.confidence >= 65
-          && analysis.holderAnalysis.totalHolders >= 3
-          && analysis.uniqueBuyers >= 3;
+        const strongSignal = decision.confidence >= 55
+          && analysis.holderAnalysis.totalHolders >= 2
+          && analysis.uniqueBuyers >= 2;
         if (!strongSignal) {
           logger.info({ symbol: analysis.symbol, score: Math.round(decision.confidence), holders: analysis.holderAnalysis.totalHolders }, 'Early eval — waiting for full eval');
           return;
@@ -304,13 +309,13 @@ export class BotEngine {
         logger.info({ symbol: analysis.symbol, score: Math.round(decision.confidence) }, 'EARLY BUY — strong signal');
       }
 
-      // Full phase: require minimum holders and buyers
+      // Full phase: require minimum 2 holders and 2 unique buyers
       if (phase === 'full') {
-        if (analysis.holderAnalysis.totalHolders < 3) {
+        if (analysis.holderAnalysis.totalHolders < 2) {
           logger.info({ symbol: analysis.symbol, holders: analysis.holderAnalysis.totalHolders }, 'Too few holders — skipping');
           return;
         }
-        if (analysis.uniqueBuyers < 3) {
+        if (analysis.uniqueBuyers < 2) {
           logger.info({ symbol: analysis.symbol, uniqueBuyers: analysis.uniqueBuyers }, 'Too few unique buyers — skipping');
           return;
         }
@@ -422,14 +427,16 @@ export class BotEngine {
 
   private checkPositions(): void {
     const exits = this.trader.checkPositionExits();
-    for (const { position, reason, partial } of exits) {
-      if (partial) {
+    for (const { position, reason, partial, pctToSell, stage } of exits) {
+      if (partial && pctToSell && stage) {
         logger.info({
           symbol: position.symbol,
+          stage,
           multiplier: position.profitMultiplier.toFixed(2),
           peak: position.peakMultiplier.toFixed(2),
-        }, 'PARTIAL PROFIT — selling 50%');
-        this.trader.executePartialSell(position);
+          pctToSell: `${(pctToSell * 100).toFixed(0)}%`,
+        }, `SCALP TAKE ${stage}`);
+        this.trader.executePartialSell(position, pctToSell, stage);
         continue;
       }
 

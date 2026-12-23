@@ -42,7 +42,7 @@ export const config = {
     priorityFeeLamports: envNum('PRIORITY_FEE_LAMPORTS', 100000),
     targetProfitMultiplier: envNum('TARGET_PROFIT_MULTIPLIER', 5),
     stopLossPercentage: envNum('STOP_LOSS_PERCENTAGE', 0.5),
-    maxPositions: envNum('MAX_POSITIONS', 3),
+    maxPositions: envNum('MAX_POSITIONS', 5),
     minMarketCapSOL: envNum('MIN_MARKET_CAP_SOL', 1),
     maxMarketCapSOL: envNum('MAX_MARKET_CAP_SOL', 200),
     minHolders: envNum('MIN_HOLDERS', 10),

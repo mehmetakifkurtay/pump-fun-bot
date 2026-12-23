@@ -167,22 +167,22 @@ export class SniperStrategy {
 
     // === DECISION ===
 
-    if (adjusted >= 65) {
+    if (adjusted >= 60) {
       const amount = this.calculatePositionSize(adjusted, analysis.currentMarketCapSOL);
       return { action: 'buy', confidence: adjusted, reasons, suggestedAmountSOL: amount };
     }
 
-    if (adjusted >= 50) {
+    if (adjusted >= 45) {
       const amount = this.calculatePositionSize(adjusted, analysis.currentMarketCapSOL) * 0.5;
       return {
         action: 'buy',
         confidence: adjusted,
-        reasons: [...reasons, 'Reduced position (medium confidence)'],
+        reasons: [...reasons, 'Scalp position (medium confidence)'],
         suggestedAmountSOL: amount,
       };
     }
 
-    if (adjusted >= 35) {
+    if (adjusted >= 30) {
       return { action: 'watch', confidence: adjusted, reasons: [...reasons, 'Watching'] };
     }
 

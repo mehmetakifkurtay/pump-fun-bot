@@ -90,11 +90,13 @@ export interface Position {
   peakMultiplier: number;     // highest multiplier reached (for trailing stop)
   entryTimestamp: number;
   status: 'open' | 'closed' | 'pending';
-  partialSold: boolean;       // true if 50% already sold at partial target
-  partialSoldAmount: number;  // SOL received from partial sell
+  partialSold: boolean;       // true if any partial sold
+  partialSoldAmount: number;  // total SOL received from partial sells
+  partialStage: number;       // 0 = none, 1 = scalp1 (30%), 2 = scalp2 (30% more)
+  remainingPct: number;       // fraction of original position still held (1.0 = full)
   exitPriceSOL?: number;
   exitTimestamp?: number;
-  exitReason?: 'target_hit' | 'stop_loss' | 'trailing_stop' | 'partial_profit' | 'rug_detected' | 'manual' | 'timeout';
+  exitReason?: 'target_hit' | 'stop_loss' | 'trailing_stop' | 'partial_profit' | 'rug_detected' | 'manual' | 'timeout' | 'scalp_timeout';
 }
 
 export interface BotConfig {

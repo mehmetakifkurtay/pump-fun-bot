@@ -24,10 +24,12 @@ export class Trader {
   private cooldownUntil = 0;
   private readonly COOLDOWN_MS = 10 * 60 * 1000; // 10 min cooldown after streak
 
-  // --- Trailing stop / partial profit config ---
-  private readonly PARTIAL_PROFIT_MULTIPLIER = 2;    // sell 50% at 2x
-  private readonly TRAILING_STOP_ACTIVATION = 1.5;   // activate trailing stop at 1.5x
-  private readonly TRAILING_STOP_PERCENTAGE = 0.3;    // trail by 30% from peak
+  // --- Scalp + ride profit taking ---
+  private readonly SCALP_TAKE_1 = 1.3;              // sell 30% at 1.3x
+  private readonly SCALP_TAKE_2 = 1.7;              // sell 30% more at 1.7x
+  private readonly TRAILING_STOP_ACTIVATION = 1.2;   // activate trailing stop at 1.2x
+  private readonly TRAILING_STOP_PERCENTAGE = 0.20;   // trail by 20% from peak (tighter)
+  private readonly SCALP_TIMEOUT_MS = 60_000;        // force close after 60s if < 1.1x
 
   getState(): BotState {
     return { ...this.state };
@@ -108,6 +110,8 @@ export class Trader {
       status: 'open',
       partialSold: false,
       partialSoldAmount: 0,
+      partialStage: 0,
+      remainingPct: 1.0,
     };
 
     this.state.positions.push(position);
@@ -165,6 +169,8 @@ export class Trader {
         status: 'open',
         partialSold: false,
         partialSoldAmount: 0,
+        partialStage: 0,
+        remainingPct: 1.0,
       };
 
       this.state.positions.push(position);
@@ -196,16 +202,18 @@ export class Trader {
     return this.realSell(position, reason);
   }
 
-  async executePartialSell(position: Position): Promise<boolean> {
-    if (position.partialSold) return false;
-
+  async executePartialSell(position: Position, pctToSell: number, stage: number): Promise<boolean> {
     if (config.bot.mode === 'dry_run') {
-      const halfValue = position.currentValueSOL / 2;
-      position.partialSold = true;
-      position.partialSoldAmount = halfValue;
-      position.solInvested = position.solInvested / 2; // effectively halve risk
+      const sellValue = position.currentValueSOL * pctToSell;
+      const sellCost = position.solInvested * pctToSell;
+      const profit = sellValue - sellCost;
 
-      const profit = halfValue - (position.solInvested); // profit from the sold half
+      position.partialSold = true;
+      position.partialSoldAmount += sellValue;
+      position.partialStage = stage;
+      position.remainingPct -= pctToSell;
+      position.solInvested *= (1 - pctToSell);
+
       this.state.totalProfitSOL += profit;
       this.state.monthlyProfitSOL += profit;
       this.state.totalTradesExecuted++;
@@ -214,24 +222,25 @@ export class Trader {
         {
           mode: 'DRY_RUN',
           symbol: position.symbol,
-          multiplier: position.profitMultiplier,
-          halfSold: halfValue,
+          stage,
+          pctSold: `${(pctToSell * 100).toFixed(0)}%`,
+          multiplier: position.profitMultiplier.toFixed(2),
+          solReceived: sellValue.toFixed(4),
+          profit: profit.toFixed(4),
+          remainingPct: `${(position.remainingPct * 100).toFixed(0)}%`,
         },
-        'PARTIAL SELL — secured 50% profit',
+        `SCALP TAKE ${stage}`,
       );
       return true;
     }
 
-    // Real partial sell
     try {
       const tokenBalance = await this.swapExecutor.getTokenBalance(position.mint);
       if (tokenBalance === 0n) return false;
 
-      const halfTokens = tokenBalance / 2n;
+      const tokensToSell = BigInt(Math.floor(Number(tokenBalance) * (pctToSell / position.remainingPct)));
       const result = await this.swapExecutor.sellOnBondingCurve(
-        position.mint,
-        halfTokens,
-        config.bot.slippageBps,
+        position.mint, tokensToSell, config.bot.slippageBps,
       );
 
       if (!result.success) {
@@ -239,11 +248,17 @@ export class Trader {
         return false;
       }
 
-      position.partialSold = true;
-      position.partialSoldAmount = result.solReceived ?? 0;
-      position.tokenAmount = Number(tokenBalance - halfTokens);
+      const solReceived = result.solReceived ?? 0;
+      const sellCost = position.solInvested * pctToSell;
+      const profit = solReceived - sellCost;
 
-      const profit = position.partialSoldAmount - (position.solInvested / 2);
+      position.partialSold = true;
+      position.partialSoldAmount += solReceived;
+      position.partialStage = stage;
+      position.remainingPct -= pctToSell;
+      position.solInvested *= (1 - pctToSell);
+      position.tokenAmount = Number(tokenBalance - tokensToSell);
+
       this.state.totalProfitSOL += profit;
       this.state.monthlyProfitSOL += profit;
       this.state.totalTradesExecuted++;
@@ -252,11 +267,12 @@ export class Trader {
         {
           mode: 'LIVE',
           symbol: position.symbol,
+          stage,
           signature: result.signature,
-          solReceived: position.partialSoldAmount,
-          multiplier: position.profitMultiplier,
+          solReceived,
+          multiplier: position.profitMultiplier.toFixed(2),
         },
-        'PARTIAL SELL — secured 50% profit',
+        `SCALP TAKE ${stage}`,
       );
       return true;
     } catch (err) {
@@ -388,25 +404,31 @@ export class Trader {
     }
   }
 
-  checkPositionExits(): Array<{ position: Position; reason: Position['exitReason']; partial?: boolean }> {
-    const exits: Array<{ position: Position; reason: Position['exitReason']; partial?: boolean }> = [];
+  checkPositionExits(): Array<{ position: Position; reason: Position['exitReason']; partial?: boolean; pctToSell?: number; stage?: number }> {
+    const exits: Array<{ position: Position; reason: Position['exitReason']; partial?: boolean; pctToSell?: number; stage?: number }> = [];
 
     for (const pos of this.state.positions) {
       if (pos.status !== 'open') continue;
 
-      // 1) Target hit (full sell)
+      const ageMs = Date.now() - pos.entryTimestamp;
+
+      // 1) Target hit (full sell) — 5x
       if (pos.profitMultiplier >= config.bot.targetProfitMultiplier) {
         exits.push({ position: pos, reason: 'target_hit' });
         continue;
       }
 
-      // 2) Partial profit: sell 50% at 2x (only once)
-      if (!pos.partialSold && pos.profitMultiplier >= this.PARTIAL_PROFIT_MULTIPLIER) {
-        exits.push({ position: pos, reason: 'partial_profit', partial: true });
-        // don't continue — let remaining ride
+      // 2) Scalp take 1: sell 30% at 1.3x
+      if (pos.partialStage < 1 && pos.profitMultiplier >= this.SCALP_TAKE_1) {
+        exits.push({ position: pos, reason: 'partial_profit', partial: true, pctToSell: 0.3, stage: 1 });
       }
 
-      // 3) Trailing stop: activates above 1.5x, trails 30% from peak
+      // 3) Scalp take 2: sell 30% more at 1.7x
+      if (pos.partialStage === 1 && pos.profitMultiplier >= this.SCALP_TAKE_2) {
+        exits.push({ position: pos, reason: 'partial_profit', partial: true, pctToSell: 0.3, stage: 2 });
+      }
+
+      // 4) Trailing stop: activates above 1.2x, trails 20% from peak
       if (pos.peakMultiplier >= this.TRAILING_STOP_ACTIVATION) {
         const trailingThreshold = pos.peakMultiplier * (1 - this.TRAILING_STOP_PERCENTAGE);
         if (pos.profitMultiplier <= trailingThreshold) {
@@ -415,15 +437,22 @@ export class Trader {
         }
       }
 
-      // 4) Fixed stop loss (before trailing activates)
+      // 5) Fixed stop loss
       if (pos.profitMultiplier <= (1 - config.bot.stopLossPercentage)) {
         exits.push({ position: pos, reason: 'stop_loss' });
         continue;
       }
 
-      // 5) Timeout: close after 2 hours if below 1.5x
-      const ageMs = Date.now() - pos.entryTimestamp;
-      if (ageMs > 2 * 60 * 60 * 1000 && pos.profitMultiplier < 1.5) {
+      // 6) Scalp timeout: if no meaningful growth after 60s, close to free capital
+      if (ageMs > this.SCALP_TIMEOUT_MS && pos.partialStage === 0) {
+        if (pos.profitMultiplier < 1.1) {
+          exits.push({ position: pos, reason: 'scalp_timeout' });
+          continue;
+        }
+      }
+
+      // 7) Timeout: close after 10 min if below 1.5x (keep capital moving)
+      if (ageMs > 10 * 60 * 1000 && pos.profitMultiplier < 1.5) {
         exits.push({ position: pos, reason: 'timeout' });
       }
     }
