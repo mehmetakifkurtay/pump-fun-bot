@@ -87,11 +87,14 @@ export interface Position {
   currentPriceSOL: number;
   currentValueSOL: number;
   profitMultiplier: number;   // current_value / invested
+  peakMultiplier: number;     // highest multiplier reached (for trailing stop)
   entryTimestamp: number;
   status: 'open' | 'closed' | 'pending';
+  partialSold: boolean;       // true if 50% already sold at partial target
+  partialSoldAmount: number;  // SOL received from partial sell
   exitPriceSOL?: number;
   exitTimestamp?: number;
-  exitReason?: 'target_hit' | 'stop_loss' | 'manual' | 'timeout';
+  exitReason?: 'target_hit' | 'stop_loss' | 'trailing_stop' | 'partial_profit' | 'rug_detected' | 'manual' | 'timeout';
 }
 
 export interface BotConfig {

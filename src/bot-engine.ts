@@ -7,6 +7,7 @@ import { SocialMonitor } from './services/social-monitor.js';
 import { Trader } from './services/trader.js';
 import { SniperStrategy } from './strategies/sniper-strategy.js';
 import { DataRecorder } from './services/data-recorder.js';
+import { RugDetector } from './services/rug-detector.js';
 import type { TokenCreationEvent, TradeEvent } from './types/index.js';
 
 export class BotEngine {
@@ -17,6 +18,7 @@ export class BotEngine {
   private trader: Trader;
   private strategy: SniperStrategy;
   private recorder: DataRecorder;
+  private rugDetector: RugDetector;
 
   // Tokens being watched (recently created, collecting trade data)
   private watchedTokens = new Map<string, { event: TokenCreationEvent; since: number }>();
@@ -34,6 +36,22 @@ export class BotEngine {
     this.trader = new Trader();
     this.strategy = new SniperStrategy();
     this.recorder = new DataRecorder();
+    this.rugDetector = new RugDetector();
+
+    // Wire rug detection alerts — immediately sell
+    this.rugDetector.onAlert(alert => {
+      const openPositions = this.trader.getOpenPositions();
+      const affected = openPositions.find(p => p.mint === alert.mint);
+      if (affected) {
+        logger.warn(
+          { symbol: affected.symbol, type: alert.type, details: alert.details },
+          'RUG ALERT — emergency sell!',
+        );
+        this.trader.executeSell(affected, 'rug_detected').then(success => {
+          if (success) this.stopWatching(affected.mint);
+        });
+      }
+    });
   }
 
   async start(): Promise<void> {
@@ -95,8 +113,9 @@ export class BotEngine {
       'New token detected',
     );
 
-    // Register with momentum detector
+    // Register with detectors
     this.momentum.registerToken(event);
+    this.rugDetector.registerToken(event);
 
     // Start tracking social mentions
     this.social.trackToken(event.mint, event.symbol);
@@ -112,6 +131,7 @@ export class BotEngine {
     // Record for analysis
     this.analyzer.recordTrade(trade);
     this.momentum.addTrade(trade);
+    this.rugDetector.processTrade(trade);
 
     // Update open positions
     this.trader.updatePositionPrice(trade.mint, trade.marketCapSol);
@@ -145,6 +165,13 @@ export class BotEngine {
     const socialReport = this.social.getDetailedReport(event.mint);
     if (socialReport) {
       logger.debug(socialReport, 'Social report');
+    }
+
+    // Check rug detection before buying
+    if (this.rugDetector.isRugDetected(event.mint)) {
+      logger.info({ symbol: event.symbol }, 'Skipping — rug detected');
+      this.stopWatching(event.mint);
+      return;
     }
 
     // Strategy decision
@@ -186,14 +213,30 @@ export class BotEngine {
 
   private checkPositions(): void {
     const exits = this.trader.checkPositionExits();
-    for (const { position, reason } of exits) {
+    for (const { position, reason, partial } of exits) {
+      if (partial) {
+        // Partial profit — sell 50%, keep rest
+        logger.info(
+          {
+            symbol: position.symbol,
+            multiplier: position.profitMultiplier,
+            peakMultiplier: position.peakMultiplier,
+          },
+          'PARTIAL PROFIT — selling 50%',
+        );
+        this.trader.executePartialSell(position);
+        continue;
+      }
+
       logger.info(
         {
           symbol: position.symbol,
           reason,
           multiplier: position.profitMultiplier,
+          peakMultiplier: position.peakMultiplier,
           invested: position.solInvested,
           currentValue: position.currentValueSOL,
+          partialSold: position.partialSold,
         },
         'EXIT SIGNAL',
       );
@@ -216,6 +259,7 @@ export class BotEngine {
     this.social.untrackToken(mint);
     this.momentum.removeToken(mint);
     this.analyzer.clearTokenData(mint);
+    this.rugDetector.removeToken(mint);
   }
 
   private cleanupWatchedTokens(): void {
@@ -272,6 +316,8 @@ export class BotEngine {
       monthlyProfitSOL: state.monthlyProfitSOL,
       targetSOL: config.bot.monthlyTargetSOL,
       targetReached: state.targetReached,
+      consecutiveLosses: this.trader.getConsecutiveLosses(),
+      onCooldown: this.trader.isOnCooldown(),
     };
   }
 }

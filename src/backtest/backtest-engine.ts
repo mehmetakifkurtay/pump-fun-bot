@@ -1,6 +1,7 @@
 import { logger } from '../utils/logger.js';
 import { config } from '../config/index.js';
 import { MomentumDetector } from '../services/momentum-detector.js';
+import { RugDetector } from '../services/rug-detector.js';
 import type { BacktestDataset, RecordedEvent } from './data-loader.js';
 import type { TokenCreationEvent, TradeEvent } from '../types/index.js';
 
@@ -11,6 +12,9 @@ export interface BacktestConfig {
   maxPositions: number;
   minSafetyScore: number;
   timeoutMs: number;
+  partialProfitMultiplier: number;
+  trailingStopActivation: number;
+  trailingStopPercentage: number;
 }
 
 interface SimulatedPosition {
@@ -25,6 +29,8 @@ interface SimulatedPosition {
   exitTimestamp?: number;
   exitReason?: string;
   peakMultiplier: number;
+  partialSold: boolean;
+  partialProfitSOL: number;
 }
 
 export interface BacktestResult {
@@ -60,6 +66,7 @@ interface TimelineEntry {
 
 export class BacktestEngine {
   private momentum: MomentumDetector;
+  private rugDetector: RugDetector;
   private btConfig: BacktestConfig;
 
   private positions: SimulatedPosition[] = [];
@@ -71,9 +78,11 @@ export class BacktestEngine {
   private tokensAnalyzed = 0;
   private balanceHistory: number[] = [];
   private evaluatedTokens = new Set<string>();
+  private consecutiveLosses = 0;
 
   constructor(btConfig?: Partial<BacktestConfig>) {
     this.momentum = new MomentumDetector();
+    this.rugDetector = new RugDetector();
 
     this.btConfig = {
       maxBuyAmountSOL: btConfig?.maxBuyAmountSOL ?? config.bot.maxBuyAmountSOL,
@@ -82,6 +91,9 @@ export class BacktestEngine {
       maxPositions: btConfig?.maxPositions ?? config.bot.maxPositions,
       minSafetyScore: btConfig?.minSafetyScore ?? config.bot.minSafetyScore,
       timeoutMs: btConfig?.timeoutMs ?? 2 * 60 * 60 * 1000,
+      partialProfitMultiplier: btConfig?.partialProfitMultiplier ?? 2,
+      trailingStopActivation: btConfig?.trailingStopActivation ?? 1.5,
+      trailingStopPercentage: btConfig?.trailingStopPercentage ?? 0.3,
     };
   }
 
@@ -125,6 +137,8 @@ export class BacktestEngine {
     this.tokensAnalyzed = 0;
     this.balanceHistory = [];
     this.evaluatedTokens.clear();
+    this.consecutiveLosses = 0;
+    this.rugDetector = new RugDetector();
   }
 
   private processEvent(event: RecordedEvent): void {
@@ -139,6 +153,7 @@ export class BacktestEngine {
     this.tokenEvents.set(event.mint, event);
     this.tradeHistory.set(event.mint, []);
     this.momentum.registerToken(event);
+    this.rugDetector.registerToken(event);
   }
 
   private onTrade(trade: TradeEvent, ts: number): void {
@@ -147,6 +162,15 @@ export class BacktestEngine {
       trades.push(trade);
     }
     this.momentum.addTrade(trade);
+
+    // Rug detection
+    const rugAlert = this.rugDetector.processTrade(trade);
+    if (rugAlert) {
+      const affected = this.positions.find(p => p.mint === trade.mint);
+      if (affected) {
+        this.closePosition(affected, 'rug_detected', ts);
+      }
+    }
 
     // Update open positions
     for (const pos of this.positions) {
@@ -161,10 +185,12 @@ export class BacktestEngine {
 
     this.checkExits(ts);
 
-    // Entry evaluation
+    // Entry evaluation — skip if on cooldown
+    if (this.consecutiveLosses >= 3) return;
     if (this.positions.length >= this.btConfig.maxPositions) return;
     if (this.positions.some(p => p.mint === trade.mint)) return;
     if (this.evaluatedTokens.has(trade.mint)) return;
+    if (this.rugDetector.isRugDetected(trade.mint)) return;
 
     const tokenTrades = this.tradeHistory.get(trade.mint);
     if (!tokenTrades || tokenTrades.length < 10) return;
@@ -195,7 +221,9 @@ export class BacktestEngine {
 
     this.buySignalCount++;
     const confidence = compositeScore / 100;
-    const amount = this.btConfig.maxBuyAmountSOL * Math.min(1, confidence);
+    // Reduce size after consecutive losses
+    const lossPenalty = this.consecutiveLosses >= 2 ? 0.5 : this.consecutiveLosses >= 1 ? 0.75 : 1;
+    const amount = this.btConfig.maxBuyAmountSOL * Math.min(1, confidence) * lossPenalty;
 
     const pos: SimulatedPosition = {
       id: `bt_${ts}_${tokenEvent.mint.slice(0, 8)}`,
@@ -207,6 +235,8 @@ export class BacktestEngine {
       profitMultiplier: 1,
       entryTimestamp: ts,
       peakMultiplier: 1,
+      partialSold: false,
+      partialProfitSOL: 0,
     };
 
     this.positions.push(pos);
@@ -292,11 +322,41 @@ export class BacktestEngine {
     const toClose: Array<{ pos: SimulatedPosition; reason: string }> = [];
 
     for (const pos of this.positions) {
+      // 1) Target hit
       if (pos.profitMultiplier >= this.btConfig.targetProfitMultiplier) {
         toClose.push({ pos, reason: 'target_hit' });
-      } else if (pos.profitMultiplier <= (1 - this.btConfig.stopLossPercentage)) {
+        continue;
+      }
+
+      // 2) Partial profit: sell half at 2x (once)
+      if (!pos.partialSold && pos.profitMultiplier >= this.btConfig.partialProfitMultiplier) {
+        const halfProfit = (pos.solInvested * pos.profitMultiplier) / 2;
+        pos.partialSold = true;
+        pos.partialProfitSOL = halfProfit;
+        pos.solInvested = pos.solInvested / 2;
+        this.timeline.push({
+          ts, event: 'PARTIAL_SELL',
+          details: { symbol: pos.symbol, multiplier: pos.profitMultiplier, secured: halfProfit },
+        });
+      }
+
+      // 3) Trailing stop: activates above threshold, trails from peak
+      if (pos.peakMultiplier >= this.btConfig.trailingStopActivation) {
+        const trailingThreshold = pos.peakMultiplier * (1 - this.btConfig.trailingStopPercentage);
+        if (pos.profitMultiplier <= trailingThreshold) {
+          toClose.push({ pos, reason: 'trailing_stop' });
+          continue;
+        }
+      }
+
+      // 4) Fixed stop loss
+      if (pos.profitMultiplier <= (1 - this.btConfig.stopLossPercentage)) {
         toClose.push({ pos, reason: 'stop_loss' });
-      } else if (ts - pos.entryTimestamp > this.btConfig.timeoutMs && pos.profitMultiplier < 1.5) {
+        continue;
+      }
+
+      // 5) Timeout
+      if (ts - pos.entryTimestamp > this.btConfig.timeoutMs && pos.profitMultiplier < 1.5) {
         toClose.push({ pos, reason: 'timeout' });
       }
     }
@@ -313,8 +373,17 @@ export class BacktestEngine {
     this.closedPositions.push(pos);
     this.positions = this.positions.filter(p => p.id !== pos.id);
 
-    const pnl = pos.solInvested * (pos.profitMultiplier - 1);
-    this.balanceHistory.push(pnl);
+    // PnL: remaining portion + any partial profit already secured
+    const remainingPnl = pos.solInvested * (pos.profitMultiplier - 1);
+    const totalPnl = remainingPnl + (pos.partialSold ? pos.partialProfitSOL - pos.solInvested : 0);
+    this.balanceHistory.push(totalPnl);
+
+    // Track loss streak
+    if (totalPnl < 0) {
+      this.consecutiveLosses++;
+    } else {
+      this.consecutiveLosses = 0;
+    }
 
     this.timeline.push({
       ts,
@@ -324,13 +393,16 @@ export class BacktestEngine {
         reason,
         multiplier: pos.profitMultiplier,
         peakMultiplier: pos.peakMultiplier,
-        pnl,
+        pnl: totalPnl,
+        partialSold: pos.partialSold,
         holdTimeMs: ts - pos.entryTimestamp,
+        consecutiveLosses: this.consecutiveLosses,
       },
     });
 
-    // Cleanup momentum data
+    // Cleanup
     this.momentum.removeToken(pos.mint);
+    this.rugDetector.removeToken(pos.mint);
   }
 
   private buildResult(dataset: BacktestDataset): BacktestResult {
