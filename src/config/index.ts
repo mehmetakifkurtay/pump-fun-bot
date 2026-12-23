@@ -44,7 +44,7 @@ export const config = {
     stopLossPercentage: envNum('STOP_LOSS_PERCENTAGE', 0.5),
     maxPositions: envNum('MAX_POSITIONS', 3),
     minMarketCapSOL: envNum('MIN_MARKET_CAP_SOL', 1),
-    maxMarketCapSOL: envNum('MAX_MARKET_CAP_SOL', 50),
+    maxMarketCapSOL: envNum('MAX_MARKET_CAP_SOL', 200),
     minHolders: envNum('MIN_HOLDERS', 10),
     maxSingleHolderPct: envNum('MAX_SINGLE_HOLDER_PCT', 0.15),
     requireMintRevoked: envBool('REQUIRE_MINT_REVOKED', true),

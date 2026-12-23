@@ -89,7 +89,8 @@ export class SniperStrategy {
 
     // === HARD FILTERS ===
 
-    if (analysis.safetyScore < config.bot.minSafetyScore) {
+    // Hard safety reject only for truly dangerous tokens
+    if (analysis.safetyScore < 25) {
       return {
         action: 'skip',
         confidence: 95,
@@ -103,15 +104,6 @@ export class SniperStrategy {
 
     if (analysis.currentMarketCapSOL > config.bot.maxMarketCapSOL) {
       return { action: 'skip', confidence: 90, reasons: [`MCap too high: ${analysis.currentMarketCapSOL.toFixed(1)} SOL`] };
-    }
-
-    if (analysis.currentMarketCapSOL < config.bot.minMarketCapSOL) {
-      return { action: 'watch', confidence: 50, reasons: [`MCap too low: ${analysis.currentMarketCapSOL.toFixed(2)} SOL`] };
-    }
-
-    // Not enough unique buyers
-    if (analysis.uniqueBuyers < 3) {
-      return { action: 'watch', confidence: 40, reasons: [`Too few buyers: ${analysis.uniqueBuyers}`] };
     }
 
     // === SCORING (adjusted for no social data reality) ===

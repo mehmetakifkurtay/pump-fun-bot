@@ -189,6 +189,7 @@ export class BotEngine {
     this.rugDetector.registerToken(event);
     this.social.trackToken(event.mint, event.symbol);
     this.stream.subscribeToTokenTrades(event.mint);
+    this.logStream.watchToken(event.mint);
 
     logger.info({
       symbol: event.symbol,
@@ -233,8 +234,10 @@ export class BotEngine {
     if (!this.watchedTokens.has(event.mint)) return;
 
     const trades = this.tradeHistory.get(event.mint);
-    if (!trades || trades.length < 2) return;
-    if (phase === 'early' && trades.length < 3) return;
+    if (!trades || trades.length < 1) {
+      logger.debug({ symbol: event.symbol, phase, trades: trades?.length ?? 0 }, 'Eval skipped — no trades yet');
+      return;
+    }
 
     // Check rug before buying
     if (this.rugDetector.isRugDetected(event.mint)) {
@@ -271,23 +274,24 @@ export class BotEngine {
       reasons: decision.reasons,
     });
 
+    // Log every evaluation result
+    logger.info({
+      phase,
+      symbol: analysis.symbol,
+      action: decision.action,
+      confidence: Math.round(decision.confidence),
+      safety: analysis.safetyScore,
+      momentum: momentumResult.score,
+      creator: creatorEval.trustScore,
+      trades: trades.length,
+      holders: analysis.holderAnalysis.totalHolders,
+      volume: analysis.volumeSOL.toFixed(2),
+      mcap: analysis.currentMarketCapSOL.toFixed(1),
+      reasons: decision.reasons.slice(0, 3),
+    }, `EVAL: ${decision.action.toUpperCase()}`);
+
     if (decision.action === 'buy') {
       this.stats.buySignals++;
-      logger.info({
-        phase,
-        symbol: analysis.symbol,
-        mint: analysis.mint.slice(0, 12),
-        confidence: decision.confidence.toFixed(0),
-        amount: decision.suggestedAmountSOL,
-        safety: analysis.safetyScore,
-        momentum: momentumResult.score,
-        creator: creatorEval.trustScore,
-        social: socialScore,
-        mcap: analysis.currentMarketCapSOL.toFixed(1),
-        holders: analysis.holderAnalysis.totalHolders,
-        volume: analysis.volumeSOL.toFixed(2),
-        reasons: decision.reasons.slice(0, 3),
-      }, 'BUY SIGNAL');
 
       const position = await this.trader.executeBuy(analysis);
       if (position && this.trader.hasReachedTarget()) {
@@ -327,33 +331,41 @@ export class BotEngine {
       clusterCount: 0,
     };
 
-    let safetyScore = 65;
-    if (holders.length < 3) safetyScore -= 25;
-    else if (holders.length < 5) safetyScore -= 15;
-    else if (holders.length < 10) safetyScore -= 5;
-    else if (holders.length > 20) safetyScore += 5;
+    // Start at 50 — new tokens naturally have few holders
+    let safetyScore = 50;
 
-    if (top1Pct > 0.6) safetyScore -= 30;
-    else if (top1Pct > 0.4) safetyScore -= 20;
-    else if (top1Pct > 0.25) safetyScore -= 10;
-    else if (top1Pct < 0.15) safetyScore += 5;
+    // Holder count (lighter penalties for new tokens)
+    if (holders.length >= 10) safetyScore += 15;
+    else if (holders.length >= 5) safetyScore += 10;
+    else if (holders.length >= 3) safetyScore += 5;
+    // 1-2 holders is normal for first 30s — no penalty
 
-    if (uniqueBuyers < 2) safetyScore -= 20;
-    else if (uniqueBuyers < 4) safetyScore -= 5;
-    else if (uniqueBuyers > 10) safetyScore += 10;
-    else if (uniqueBuyers > 5) safetyScore += 5;
+    // Concentration (only penalize extreme cases)
+    if (top1Pct > 0.8) safetyScore -= 15;
+    else if (top1Pct > 0.6) safetyScore -= 10;
+    else if (top1Pct < 0.3) safetyScore += 10;
+    else if (top1Pct < 0.5) safetyScore += 5;
 
-    if (buys.length > sells.length * 3) safetyScore += 5;
-    if (sells.length > buys.length) safetyScore -= 10;
-    if (uniqueBuyers > uniqueSellers * 2) safetyScore += 5;
+    // Buyer diversity
+    if (uniqueBuyers >= 5) safetyScore += 15;
+    else if (uniqueBuyers >= 3) safetyScore += 10;
+    else if (uniqueBuyers >= 2) safetyScore += 5;
+    // 1 buyer normal for early eval
 
+    // Buy/sell ratio
+    if (buys.length > 0 && sells.length === 0) safetyScore += 5;
+    else if (buys.length > sells.length * 2) safetyScore += 3;
+    else if (sells.length > buys.length) safetyScore -= 10;
+
+    // Creator behavior
     const creatorBuyVol = buys.filter(t => t.traderPublicKey === event.creator).reduce((s, t) => s + t.solAmount, 0);
     const creatorSellVol = sells.filter(t => t.traderPublicKey === event.creator).reduce((s, t) => s + t.solAmount, 0);
     if (creatorSellVol > creatorBuyVol * 0.5) safetyScore -= 25;
     else if (creatorSellVol === 0 && creatorBuyVol > 0) safetyScore += 5;
 
-    if (volumeSOL > 5) safetyScore += 5;
-    if (volumeSOL < 0.3) safetyScore -= 10;
+    // Volume
+    if (volumeSOL > 5) safetyScore += 10;
+    else if (volumeSOL > 1) safetyScore += 5;
 
     safetyScore = Math.max(0, Math.min(100, safetyScore));
 
@@ -419,6 +431,7 @@ export class BotEngine {
     this.tradeHistory.delete(mint);
     this.tokenEvents.delete(mint);
     this.stream.unsubscribeFromTokenTrades(mint);
+    this.logStream.unwatchToken(mint);
     this.social.untrackToken(mint);
     this.momentum.removeToken(mint);
     this.analyzer.clearTokenData(mint);

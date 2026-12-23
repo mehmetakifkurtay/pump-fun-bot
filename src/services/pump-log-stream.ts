@@ -21,28 +21,33 @@ export async function setupFetchProxy(): Promise<void> {
   }
 }
 
-const PUMP_FUN_PROGRAM = new PublicKey('6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P');
+const PUMP_PROGRAM_ID = new PublicKey('6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P');
+
+interface WatchedToken {
+  mint: string;
+  bondingCurvePDA: PublicKey;
+  lastSignature: string | null;
+  initialized: boolean;
+}
 
 export class PumpLogStream extends EventEmitter {
   private polling = false;
   private pollTimer: NodeJS.Timeout | null = null;
-  private lastSignature: string | null = null;
   public tradeCount = 0;
   private pollIntervalMs: number;
   private basePollInterval: number;
   private consecutiveErrors = 0;
-  private pendingTxFetches = 0;
-  private maxConcurrentFetches: number;
+  private watchedTokens = new Map<string, WatchedToken>();
+  private pollQueue: string[] = [];
+  private currentPollIndex = 0;
 
   constructor(pollIntervalMs?: number) {
     super();
     const info = rpcManager.getEndpointInfo();
     const isPremium = rpcManager.hasPremiumRpc();
 
-    // Conservative intervals — cloud proxy has its own rate limits
-    this.basePollInterval = pollIntervalMs ?? (isPremium ? 3000 : 6000);
+    this.basePollInterval = pollIntervalMs ?? (isPremium ? 2000 : 5000);
     this.pollIntervalMs = this.basePollInterval;
-    this.maxConcurrentFetches = isPremium ? 3 : 1;
 
     logger.info({
       endpoint: info.name,
@@ -52,8 +57,37 @@ export class PumpLogStream extends EventEmitter {
     }, 'Trade stream configured');
   }
 
+  watchToken(mint: string): void {
+    if (this.watchedTokens.has(mint)) return;
+
+    const [bondingCurvePDA] = PublicKey.findProgramAddressSync(
+      [Buffer.from('bonding-curve'), new PublicKey(mint).toBuffer()],
+      PUMP_PROGRAM_ID,
+    );
+
+    this.watchedTokens.set(mint, {
+      mint,
+      bondingCurvePDA,
+      lastSignature: null,
+      initialized: false,
+    });
+    this.rebuildQueue();
+  }
+
+  unwatchToken(mint: string): void {
+    this.watchedTokens.delete(mint);
+    this.rebuildQueue();
+  }
+
+  private rebuildQueue(): void {
+    this.pollQueue = [...this.watchedTokens.keys()];
+    if (this.currentPollIndex >= this.pollQueue.length) {
+      this.currentPollIndex = 0;
+    }
+  }
+
   async start(): Promise<void> {
-    logger.info({ interval: this.pollIntervalMs }, 'Starting Pump.fun trade polling');
+    logger.info({ interval: this.pollIntervalMs }, 'Starting per-token trade polling');
     this.polling = true;
     this.poll();
   }
@@ -61,30 +95,31 @@ export class PumpLogStream extends EventEmitter {
   private async poll(): Promise<void> {
     if (!this.polling) return;
 
+    if (this.pollQueue.length === 0) {
+      if (this.polling) {
+        this.pollTimer = setTimeout(() => this.poll(), this.pollIntervalMs);
+      }
+      return;
+    }
+
+    // Poll up to N tokens per cycle (round-robin)
+    const isPremium = rpcManager.hasPremiumRpc();
+    const tokensPerCycle = isPremium ? 3 : 1;
+    const tokensToPoll: WatchedToken[] = [];
+
+    for (let i = 0; i < Math.min(tokensPerCycle, this.pollQueue.length); i++) {
+      const mint = this.pollQueue[this.currentPollIndex];
+      const watched = this.watchedTokens.get(mint);
+      if (watched) tokensToPoll.push(watched);
+      this.currentPollIndex = (this.currentPollIndex + 1) % this.pollQueue.length;
+    }
+
     try {
-      const conn = rpcManager.getConnection();
-      const fetchLimit = rpcManager.hasPremiumRpc() ? 15 : 8;
-      const opts: any = { limit: fetchLimit };
-      if (this.lastSignature) {
-        opts.until = this.lastSignature;
-      }
-
-      const sigs = await conn.getSignaturesForAddress(PUMP_FUN_PROGRAM, opts);
-
-      if (sigs.length > 0) {
-        if (!this.lastSignature) {
-          this.lastSignature = sigs[0].signature;
-          logger.info({ count: sigs.length }, 'Initial RPC sync — skipping old signatures');
-        } else {
-          // Process in chronological order, with concurrency control
-          const toProcess = sigs.reverse().filter(s => !s.err);
-          await this.processBatch(toProcess.map(s => s.signature), conn);
-          this.lastSignature = sigs[sigs.length - 1]?.signature ?? this.lastSignature;
-        }
-      }
-
+      await Promise.allSettled(
+        tokensToPoll.map(w => this.pollToken(w))
+      );
       this.consecutiveErrors = 0;
-      // Gradually return to base interval after success
+
       if (this.pollIntervalMs > this.basePollInterval) {
         this.pollIntervalMs = Math.max(this.basePollInterval, Math.floor(this.pollIntervalMs * 0.7));
       }
@@ -96,7 +131,7 @@ export class PumpLogStream extends EventEmitter {
         logger.warn({ interval: this.pollIntervalMs, errors: this.consecutiveErrors }, 'RPC rate limited, backing off');
       } else {
         this.pollIntervalMs = Math.min(this.pollIntervalMs * 1.5, 15000);
-        logger.error({ err: msg, interval: this.pollIntervalMs }, 'RPC poll error');
+        logger.debug({ err: msg, interval: this.pollIntervalMs }, 'RPC poll error');
       }
     }
 
@@ -105,21 +140,35 @@ export class PumpLogStream extends EventEmitter {
     }
   }
 
-  private async processBatch(signatures: string[], conn: Connection): Promise<void> {
-    // Process transactions with controlled concurrency to avoid 429s
-    const chunks: string[][] = [];
-    for (let i = 0; i < signatures.length; i += this.maxConcurrentFetches) {
-      chunks.push(signatures.slice(i, i + this.maxConcurrentFetches));
+  private async pollToken(watched: WatchedToken): Promise<void> {
+    const conn = rpcManager.getConnection();
+    const opts: any = { limit: 10 };
+    if (watched.lastSignature) {
+      opts.until = watched.lastSignature;
     }
 
-    for (const chunk of chunks) {
-      const results = await Promise.allSettled(
-        chunk.map(sig => this.processTransaction(sig, conn))
-      );
-      // Delay between chunks to stay under proxy rate limit
-      if (chunks.length > 1) {
-        await new Promise(r => setTimeout(r, 500));
+    const sigs = await conn.getSignaturesForAddress(watched.bondingCurvePDA, opts);
+
+    if (sigs.length === 0) return;
+
+    if (!watched.initialized) {
+      watched.lastSignature = sigs[0].signature;
+      watched.initialized = true;
+      return;
+    }
+
+    const toProcess = sigs.reverse().filter(s => !s.err);
+
+    for (const sig of toProcess) {
+      try {
+        await this.processTransaction(sig.signature, conn);
+      } catch {
+        // skip individual tx errors
       }
+    }
+
+    if (sigs.length > 0) {
+      watched.lastSignature = sigs[0].signature;
     }
   }
 

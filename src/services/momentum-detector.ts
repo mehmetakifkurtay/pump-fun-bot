@@ -18,7 +18,7 @@ interface TokenMomentum {
 export class MomentumDetector {
   private tokenData = new Map<string, TokenMomentum>();
   private readonly WINDOW_MS = 5 * 60 * 1000;
-  private readonly MIN_TRADES_FOR_SIGNAL = 3; // lowered from 5 — real data has fewer trades per token
+  private readonly MIN_TRADES_FOR_SIGNAL = 1;
 
   registerToken(event: TokenCreationEvent): void {
     this.tokenData.set(event.mint, {
