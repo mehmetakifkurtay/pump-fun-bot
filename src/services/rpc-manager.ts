@@ -97,7 +97,10 @@ export class RpcManager {
     const ep = this.getBestEndpoint();
     let conn = this.connections.get(ep.url);
     if (!conn) {
-      conn = new Connection(ep.url, { commitment: 'confirmed' });
+      conn = new Connection(ep.url, {
+        commitment: 'confirmed',
+        disableRetryOnRateLimit: true,
+      });
       this.connections.set(ep.url, conn);
     }
     ep.requestCount++;
