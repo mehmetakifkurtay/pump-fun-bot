@@ -9,19 +9,13 @@ import {
 } from '@solana/web3.js';
 import bs58 from 'bs58';
 import { config } from '../config/index.js';
+import { rpcManager } from '../services/rpc-manager.js';
 import { logger } from './logger.js';
 
-let connection: Connection | null = null;
 let wallet: Keypair | null = null;
 
 export function getConnection(): Connection {
-  if (!connection) {
-    connection = new Connection(config.solana.rpcUrl, {
-      commitment: 'confirmed',
-      wsEndpoint: config.solana.wsUrl,
-    });
-  }
-  return connection;
+  return rpcManager.getConnection();
 }
 
 export function getWallet(): Keypair {

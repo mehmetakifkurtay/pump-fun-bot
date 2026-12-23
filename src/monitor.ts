@@ -4,7 +4,7 @@ import { DataRecorder } from './services/data-recorder.js';
 import { MomentumDetector } from './services/momentum-detector.js';
 import { RugDetector } from './services/rug-detector.js';
 import { SniperStrategy } from './strategies/sniper-strategy.js';
-import { config } from './config/index.js';
+import { rpcManager } from './services/rpc-manager.js';
 import { logger } from './utils/logger.js';
 import type { TokenCreationEvent, TradeEvent, TokenAnalysis, HolderAnalysis } from './types/index.js';
 
@@ -16,15 +16,22 @@ async function main() {
   console.log('║          PUMP.FUN BOT — MONITOR MODE (REAL DATA)        ║');
   console.log('╚══════════════════════════════════════════════════════════╝');
   console.log('');
+  // Show RPC status
+  const rpcStatus = rpcManager.getStatus();
+  const rpcInfo = rpcManager.getEndpointInfo();
   console.log('  Trading yok, sadece izleme + veri kaydi + analiz');
-  console.log('  Token creation: PumpPortal WebSocket (ucretsiz)');
-  console.log('  Trade data: Solana RPC onLogs (ucretsiz)');
+  console.log('  Token creation: PumpPortal WebSocket');
+  console.log(`  Trade data: ${rpcInfo.name} (${rpcManager.hasPremiumRpc() ? 'PREMIUM' : 'PUBLIC'}) ${rpcInfo.rateLimit} rps`);
+  console.log('  RPC endpoints:');
+  for (const ep of rpcStatus) {
+    console.log(`    ${ep.healthy ? '+' : '-'} ${ep.name.padEnd(12)} ${ep.rateLimit} rps`);
+  }
   console.log('  Veriler ./data/recordings/ altina kaydedilir');
   console.log('  Ctrl+C ile durdur');
   console.log('');
 
   const stream = new PumpPortalStream();
-  const logStream = new PumpLogStream(config.solana.rpcUrl);
+  const logStream = new PumpLogStream();
   const recorder = new DataRecorder();
   const momentum = new MomentumDetector();
   const rugDetector = new RugDetector();
@@ -226,7 +233,7 @@ async function main() {
       `\n─── ${elapsed} min | ` +
       `tokens:${tokenCount} trades:${tradeCount} ` +
       `signals:${buySignalCount} rugs:${rugAlertCount} ` +
-      `rpcTrades:${logStream.tradeCount} ───`
+      `${logStream.getMode()}:${logStream.tradeCount} ───`
     );
   }, 30_000);
 

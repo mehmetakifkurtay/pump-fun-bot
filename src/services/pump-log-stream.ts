@@ -1,7 +1,10 @@
 import { Connection, PublicKey } from '@solana/web3.js';
+import WebSocket from 'ws';
+import { HttpsProxyAgent } from 'https-proxy-agent';
 import { EventEmitter } from 'events';
 import { readFileSync } from 'fs';
 import { logger } from '../utils/logger.js';
+import { rpcManager } from './rpc-manager.js';
 import type { TradeEvent } from '../types/index.js';
 
 export async function setupFetchProxy(): Promise<void> {
@@ -23,104 +26,123 @@ export async function setupFetchProxy(): Promise<void> {
 const PUMP_FUN_PROGRAM = new PublicKey('6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P');
 
 export class PumpLogStream extends EventEmitter {
-  private connection: Connection;
   private polling = false;
   private pollTimer: NodeJS.Timeout | null = null;
   private lastSignature: string | null = null;
-  private watchedMints = new Set<string>();
+  private wsConn: WebSocket | null = null;
+  private mode: 'helius-ws' | 'polling' = 'polling';
   public tradeCount = 0;
   private pollIntervalMs: number;
+  private basePollInterval: number;
+  private consecutiveErrors = 0;
 
-  constructor(rpcUrl: string, pollIntervalMs = 5000) {
+  constructor(pollIntervalMs?: number) {
     super();
-    this.pollIntervalMs = pollIntervalMs;
+    const info = rpcManager.getEndpointInfo();
 
-    // @solana/web3.js uses global fetch which respects NODE_EXTRA_CA_CERTS
-    // The proxy is handled via HTTPS_PROXY env var automatically by node fetch
-    this.connection = new Connection(rpcUrl, {
-      commitment: 'confirmed',
-    });
-  }
-
-  watchMint(mint: string): void {
-    this.watchedMints.add(mint);
-  }
-
-  unwatchMint(mint: string): void {
-    this.watchedMints.delete(mint);
+    // Helius enhanced WS: much faster, no polling needed
+    if (rpcManager.hasHelius()) {
+      this.mode = 'helius-ws';
+      this.pollIntervalMs = 0;
+      this.basePollInterval = 0;
+      logger.info({ endpoint: info.name }, 'Will use Helius Enhanced WebSocket for trades');
+    } else {
+      this.mode = 'polling';
+      // Scale poll interval by rate limit
+      this.basePollInterval = pollIntervalMs ?? Math.max(2000, Math.ceil(1000 / Math.max(1, info.rateLimit / 3)));
+      this.pollIntervalMs = this.basePollInterval;
+      logger.info({ endpoint: info.name, interval: this.pollIntervalMs }, 'Will use RPC polling for trades');
+    }
   }
 
   async start(): Promise<void> {
-    logger.info('Starting Pump.fun trade polling via Solana RPC HTTP...');
-    this.polling = true;
-    this.poll();
-  }
-
-  private async poll(): Promise<void> {
-    if (!this.polling) return;
-
-    try {
-      const opts: any = { limit: 20 };
-      if (this.lastSignature) {
-        opts.until = this.lastSignature;
-      }
-
-      const sigs = await this.connection.getSignaturesForAddress(
-        PUMP_FUN_PROGRAM,
-        opts,
-      );
-
-      if (sigs.length > 0) {
-        // Newest first, process oldest to newest
-        if (!this.lastSignature) {
-          this.lastSignature = sigs[0].signature;
-          logger.info({ count: sigs.length }, 'Initial RPC sync - skipping old signatures');
-        } else {
-          // Process each tx (newest first → reverse for chronological order)
-          for (const sig of sigs.reverse()) {
-            if (sig.err) continue;
-            try {
-              await this.processTransaction(sig.signature);
-            } catch {
-              // Skip failed tx parsing
-            }
-          }
-          this.lastSignature = sigs[sigs.length - 1]?.signature ?? this.lastSignature;
-        }
-      }
-    } catch (err: any) {
-      if (err?.message?.includes('429')) {
-        logger.warn('RPC rate limited, backing off');
-        this.pollIntervalMs = Math.min(this.pollIntervalMs * 2, 15000);
-      } else {
-        logger.error({ err: err?.message }, 'RPC poll error');
-      }
-    }
-
-    if (this.polling) {
-      this.pollTimer = setTimeout(() => this.poll(), this.pollIntervalMs);
+    if (this.mode === 'helius-ws') {
+      await this.startHeliusWs();
+    } else {
+      this.startPolling();
     }
   }
 
-  private async processTransaction(signature: string): Promise<void> {
-    const tx = await this.connection.getParsedTransaction(signature, {
-      maxSupportedTransactionVersion: 0,
+  // ─── Helius Enhanced WebSocket ────────────────────────────────
+  private async startHeliusWs(): Promise<void> {
+    const info = rpcManager.getEndpointInfo();
+    const wsUrl = info.wsUrl;
+
+    logger.info({ wsUrl: wsUrl.replace(/api-key=[^&]+/, 'api-key=***') }, 'Connecting Helius Enhanced WebSocket...');
+
+    const proxyUrl = process.env.HTTPS_PROXY || process.env.https_proxy;
+    const wsOpts: WebSocket.ClientOptions = {
+      ca: process.env.NODE_EXTRA_CA_CERTS
+        ? readFileSync(process.env.NODE_EXTRA_CA_CERTS)
+        : undefined,
+    };
+    if (proxyUrl) {
+      wsOpts.agent = new HttpsProxyAgent(proxyUrl, { ca: wsOpts.ca });
+    }
+
+    this.wsConn = new WebSocket(wsUrl, wsOpts);
+
+    this.wsConn.on('open', () => {
+      logger.info('Helius WebSocket connected');
+      this.consecutiveErrors = 0;
+
+      // Subscribe to Pump.fun program logs
+      this.wsConn!.send(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'logsSubscribe',
+        params: [
+          { mentions: [PUMP_FUN_PROGRAM.toBase58()] },
+          { commitment: 'confirmed' },
+        ],
+      }));
     });
-    if (!tx?.meta?.logMessages) return;
 
-    const logs = tx.meta.logMessages;
-    const accounts = tx.transaction.message.accountKeys.map(k =>
-      typeof k === 'string' ? k : k.pubkey.toBase58()
-    );
+    this.wsConn.on('message', (data: Buffer) => {
+      try {
+        const msg = JSON.parse(data.toString());
+        if (msg.method === 'logsNotification') {
+          this.handleLogNotification(msg.params);
+        }
+      } catch {
+        // ignore parse errors
+      }
+    });
 
-    // Look for trade event data in logs
+    this.wsConn.on('error', (err) => {
+      logger.error({ err: (err as Error).message }, 'Helius WS error');
+      this.consecutiveErrors++;
+    });
+
+    this.wsConn.on('close', () => {
+      logger.warn('Helius WS closed, falling back to polling');
+      this.mode = 'polling';
+      this.basePollInterval = 2000;
+      this.pollIntervalMs = 2000;
+      this.startPolling();
+      // Try to reconnect WS after 10s
+      setTimeout(() => {
+        if (this.mode === 'polling') {
+          this.mode = 'helius-ws';
+          this.polling = false;
+          this.startHeliusWs().catch(() => {});
+        }
+      }, 10_000);
+    });
+  }
+
+  private handleLogNotification(params: any): void {
+    const result = params?.result;
+    if (!result?.value?.logs || result?.value?.err) return;
+
+    const signature = result.value.signature;
+    const logs: string[] = result.value.logs;
+
     for (const line of logs) {
       if (!line.startsWith('Program data:')) continue;
-
       try {
         const b64 = line.slice('Program data: '.length).trim();
         const buf = Buffer.from(b64, 'base64');
-
         if (buf.length >= 8 + 32 + 8 + 8 + 1 + 32 + 8 + 8 + 8) {
           const trade = this.parseTradeEvent(buf, signature);
           if (trade) {
@@ -129,32 +151,112 @@ export class PumpLogStream extends EventEmitter {
           }
         }
       } catch {
-        // Not a trade event
+        // not a trade event
       }
     }
   }
 
+  // ─── HTTP Polling (fallback) ──────────────────────────────────
+  private startPolling(): void {
+    logger.info({ interval: this.pollIntervalMs }, 'Starting Pump.fun trade polling');
+    this.polling = true;
+    this.poll();
+  }
+
+  private async poll(): Promise<void> {
+    if (!this.polling) return;
+
+    try {
+      const conn = rpcManager.getConnection();
+      const opts: any = { limit: 15 };
+      if (this.lastSignature) {
+        opts.until = this.lastSignature;
+      }
+
+      const sigs = await conn.getSignaturesForAddress(PUMP_FUN_PROGRAM, opts);
+
+      if (sigs.length > 0) {
+        if (!this.lastSignature) {
+          this.lastSignature = sigs[0].signature;
+          logger.info({ count: sigs.length }, 'Initial RPC sync — skipping old signatures');
+        } else {
+          // Process in chronological order (oldest first)
+          for (const sig of sigs.reverse()) {
+            if (sig.err) continue;
+            try {
+              await this.processTransaction(sig.signature, conn);
+            } catch {
+              // skip
+            }
+          }
+          this.lastSignature = sigs[sigs.length - 1]?.signature ?? this.lastSignature;
+        }
+      }
+
+      this.consecutiveErrors = 0;
+      // Gradually return to base interval after success
+      if (this.pollIntervalMs > this.basePollInterval) {
+        this.pollIntervalMs = Math.max(this.basePollInterval, this.pollIntervalMs * 0.8);
+      }
+    } catch (err: any) {
+      this.consecutiveErrors++;
+      const msg = err?.message ?? '';
+      if (msg.includes('429')) {
+        this.pollIntervalMs = Math.min(this.pollIntervalMs * 2, 30000);
+        logger.warn({ interval: this.pollIntervalMs }, 'RPC rate limited, backing off');
+      } else {
+        this.pollIntervalMs = Math.min(this.pollIntervalMs * 1.5, 15000);
+        logger.error({ err: msg, interval: this.pollIntervalMs }, 'RPC poll error');
+      }
+    }
+
+    if (this.polling) {
+      this.pollTimer = setTimeout(() => this.poll(), this.pollIntervalMs);
+    }
+  }
+
+  private async processTransaction(signature: string, conn: Connection): Promise<void> {
+    const tx = await conn.getParsedTransaction(signature, {
+      maxSupportedTransactionVersion: 0,
+    });
+    if (!tx?.meta?.logMessages) return;
+
+    for (const line of tx.meta.logMessages) {
+      if (!line.startsWith('Program data:')) continue;
+      try {
+        const b64 = line.slice('Program data: '.length).trim();
+        const buf = Buffer.from(b64, 'base64');
+        if (buf.length >= 8 + 32 + 8 + 8 + 1 + 32 + 8 + 8 + 8) {
+          const trade = this.parseTradeEvent(buf, signature);
+          if (trade) {
+            this.tradeCount++;
+            this.emit('trade', trade);
+          }
+        }
+      } catch {
+        // not a trade event
+      }
+    }
+  }
+
+  // ─── Trade Event Parser ───────────────────────────────────────
   private parseTradeEvent(buf: Buffer, signature: string): TradeEvent | null {
     try {
       let offset = 8; // skip discriminator
 
-      const mintBytes = buf.subarray(offset, offset + 32);
-      const mint = new PublicKey(mintBytes).toBase58();
+      const mint = new PublicKey(buf.subarray(offset, offset + 32)).toBase58();
       offset += 32;
 
-      const solAmountRaw = buf.readBigUInt64LE(offset);
-      const solAmount = Number(solAmountRaw) / 1e9;
+      const solAmount = Number(buf.readBigUInt64LE(offset)) / 1e9;
       offset += 8;
 
-      const tokenAmountRaw = buf.readBigUInt64LE(offset);
-      const tokenAmount = Number(tokenAmountRaw) / 1e6;
+      const tokenAmount = Number(buf.readBigUInt64LE(offset)) / 1e6;
       offset += 8;
 
       const isBuy = buf[offset] === 1;
       offset += 1;
 
-      const userBytes = buf.subarray(offset, offset + 32);
-      const user = new PublicKey(userBytes).toBase58();
+      const user = new PublicKey(buf.subarray(offset, offset + 32)).toBase58();
       offset += 32;
 
       const timestamp = Number(buf.readBigInt64LE(offset));
@@ -188,12 +290,20 @@ export class PumpLogStream extends EventEmitter {
     }
   }
 
+  getMode(): string {
+    return this.mode;
+  }
+
   async stop(): Promise<void> {
     this.polling = false;
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
-    logger.info('Pump.fun trade polling stopped');
+    if (this.wsConn) {
+      this.wsConn.close();
+      this.wsConn = null;
+    }
+    logger.info('Pump.fun trade stream stopped');
   }
 }

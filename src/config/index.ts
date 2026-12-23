@@ -25,6 +25,9 @@ export const config = {
     rpcUrl: env('HELIUS_RPC_URL', env('SOLANA_RPC_URL', 'https://api.mainnet-beta.solana.com')),
     wsUrl: env('SOLANA_WS_URL', 'wss://api.mainnet-beta.solana.com'),
     walletPrivateKey: env('WALLET_PRIVATE_KEY', ''),
+    heliusApiKey: env('HELIUS_API_KEY', ''),
+    quicknodeRpcUrl: env('QUICKNODE_RPC_URL', ''),
+    alchemyRpcUrl: env('ALCHEMY_RPC_URL', ''),
   },
 
   pumpPortal: {
