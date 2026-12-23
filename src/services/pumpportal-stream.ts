@@ -1,5 +1,6 @@
 import WebSocket from 'ws';
 import { EventEmitter } from 'events';
+import { HttpsProxyAgent } from 'https-proxy-agent';
 import { config } from '../config/index.js';
 import { logger } from '../utils/logger.js';
 import type { TokenCreationEvent, TradeEvent } from '../types/index.js';
@@ -11,12 +12,24 @@ export class PumpPortalStream extends EventEmitter {
   private reconnectDelay = 1000;
   private pingInterval: NodeJS.Timeout | null = null;
   private subscribedTokens = new Set<string>();
+  public rawMessageCount = 0;
 
   async connect(): Promise<void> {
     return new Promise((resolve, reject) => {
       logger.info('Connecting to PumpPortal WebSocket...');
 
-      this.ws = new WebSocket(config.pumpPortal.wsUrl);
+      const proxyUrl = process.env.HTTPS_PROXY || process.env.https_proxy;
+      const wsOpts: WebSocket.ClientOptions = {
+        ca: process.env.NODE_EXTRA_CA_CERTS
+          ? require('fs').readFileSync(process.env.NODE_EXTRA_CA_CERTS)
+          : undefined,
+      };
+      if (proxyUrl) {
+        wsOpts.agent = new HttpsProxyAgent(proxyUrl, {
+          ca: wsOpts.ca,
+        });
+      }
+      this.ws = new WebSocket(config.pumpPortal.wsUrl, wsOpts);
 
       this.ws.on('open', () => {
         logger.info('PumpPortal WebSocket connected');
@@ -28,7 +41,11 @@ export class PumpPortalStream extends EventEmitter {
 
       this.ws.on('message', (data: Buffer) => {
         try {
+          this.rawMessageCount++;
           const msg = JSON.parse(data.toString());
+          if (msg.txType !== 'create' && msg.txType !== 'buy' && msg.txType !== 'sell') {
+            logger.info({ type: msg.txType, keys: Object.keys(msg).join(','), raw: JSON.stringify(msg).slice(0, 400) }, 'Non-trade WS message');
+          }
           this.handleMessage(msg);
         } catch (err) {
           logger.error({ err, raw: data.toString().slice(0, 200) }, 'Failed to parse WS message');
