@@ -199,9 +199,10 @@ export class BotEngine {
       creatorTrust: creatorEval.trustScore,
     }, 'Watching token');
 
-    // Evaluate at 10s and 30s
-    setTimeout(() => this.evaluateToken(event, 'early'), 10_000);
-    setTimeout(() => this.evaluateToken(event, 'full'), 30_000);
+    // Evaluate at 15s (watch only), 45s and 90s (can buy)
+    setTimeout(() => this.evaluateToken(event, 'early'), 15_000);
+    setTimeout(() => this.evaluateToken(event, 'full'), 45_000);
+    setTimeout(() => this.evaluateToken(event, 'full'), 90_000);
 
     // Auto-cleanup at 3 min
     setTimeout(() => {
@@ -291,6 +292,24 @@ export class BotEngine {
     }, `EVAL: ${decision.action.toUpperCase()}`);
 
     if (decision.action === 'buy') {
+      // Early phase = watch only, never buy — too risky, rugs haven't shown yet
+      if (phase === 'early') {
+        logger.info({ symbol: analysis.symbol, score: Math.round(decision.confidence) }, 'Early eval positive — waiting for full eval');
+        return;
+      }
+
+      // Require minimum holders before buying
+      if (analysis.holderAnalysis.totalHolders < 3) {
+        logger.info({ symbol: analysis.symbol, holders: analysis.holderAnalysis.totalHolders }, 'Too few holders — skipping');
+        return;
+      }
+
+      // Check if any sells happened (tokens with 0 sells are suspicious — may be wash trading)
+      // Only apply after 45s when sells should have appeared if real
+      if (analysis.sellCount === 0 && trades.length > 5) {
+        logger.debug({ symbol: analysis.symbol }, 'No sells yet with 5+ trades — holding');
+      }
+
       this.stats.buySignals++;
 
       const position = await this.trader.executeBuy(analysis);
@@ -331,41 +350,49 @@ export class BotEngine {
       clusterCount: 0,
     };
 
-    // Start at 50 — new tokens naturally have few holders
-    let safetyScore = 50;
+    let safetyScore = 40;
 
-    // Holder count (lighter penalties for new tokens)
-    if (holders.length >= 10) safetyScore += 15;
+    // Holder count — critical for rug avoidance
+    if (holders.length >= 15) safetyScore += 20;
+    else if (holders.length >= 10) safetyScore += 15;
     else if (holders.length >= 5) safetyScore += 10;
     else if (holders.length >= 3) safetyScore += 5;
-    // 1-2 holders is normal for first 30s — no penalty
+    else safetyScore -= 5; // 1-2 holders = risky
 
-    // Concentration (only penalize extreme cases)
-    if (top1Pct > 0.8) safetyScore -= 15;
+    // Concentration — whale dominance = rug risk
+    if (top1Pct > 0.8) safetyScore -= 20;
     else if (top1Pct > 0.6) safetyScore -= 10;
-    else if (top1Pct < 0.3) safetyScore += 10;
+    else if (top1Pct < 0.3) safetyScore += 15;
     else if (top1Pct < 0.5) safetyScore += 5;
 
-    // Buyer diversity
-    if (uniqueBuyers >= 5) safetyScore += 15;
+    // Buyer diversity — most important anti-rug signal
+    if (uniqueBuyers >= 8) safetyScore += 20;
+    else if (uniqueBuyers >= 5) safetyScore += 15;
     else if (uniqueBuyers >= 3) safetyScore += 10;
     else if (uniqueBuyers >= 2) safetyScore += 5;
-    // 1 buyer normal for early eval
+    else safetyScore -= 5; // single buyer = likely wash trade
 
-    // Buy/sell ratio
-    if (buys.length > 0 && sells.length === 0) safetyScore += 5;
-    else if (buys.length > sells.length * 2) safetyScore += 3;
-    else if (sells.length > buys.length) safetyScore -= 10;
+    // Buy/sell ratio — healthy tokens have SOME sells (profit taking)
+    if (buys.length > 0 && sells.length === 0 && buys.length > 5) {
+      safetyScore -= 5; // all buys no sells with 5+ trades = suspicious (wash trading)
+    } else if (buys.length > sells.length * 3) {
+      safetyScore += 5;
+    } else if (sells.length > buys.length) {
+      safetyScore -= 15;
+    }
 
-    // Creator behavior
+    // Creator behavior — ANY creator selling is a red flag
     const creatorBuyVol = buys.filter(t => t.traderPublicKey === event.creator).reduce((s, t) => s + t.solAmount, 0);
     const creatorSellVol = sells.filter(t => t.traderPublicKey === event.creator).reduce((s, t) => s + t.solAmount, 0);
-    if (creatorSellVol > creatorBuyVol * 0.5) safetyScore -= 25;
-    else if (creatorSellVol === 0 && creatorBuyVol > 0) safetyScore += 5;
+    if (creatorSellVol > 0) safetyScore -= 30; // any creator sell = major red flag
+    else if (creatorBuyVol > 0) safetyScore += 5;
 
-    // Volume
+    // MCap trajectory — buying at peak is dangerous
+    if (latestTrade && latestTrade.marketCapSol > 80) safetyScore -= 10;
+
+    // Volume (organic interest)
     if (volumeSOL > 5) safetyScore += 10;
-    else if (volumeSOL > 1) safetyScore += 5;
+    else if (volumeSOL > 2) safetyScore += 5;
 
     safetyScore = Math.max(0, Math.min(100, safetyScore));
 

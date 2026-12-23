@@ -141,30 +141,48 @@ export class SniperStrategy {
       reasons.push(`Good holder count: ${analysis.holderAnalysis.totalHolders}`);
     }
 
-    // Whale concentration penalty
-    if (analysis.holderAnalysis.top1HolderPct > 0.4) {
-      adjusted -= 15;
+    // Whale concentration penalty — strengthened
+    if (analysis.holderAnalysis.top1HolderPct > 0.6) {
+      adjusted -= 20;
+      reasons.push(`WARN: Top holder ${(analysis.holderAnalysis.top1HolderPct * 100).toFixed(0)}% — rug risk`);
+    } else if (analysis.holderAnalysis.top1HolderPct > 0.4) {
+      adjusted -= 10;
       reasons.push(`Top holder ${(analysis.holderAnalysis.top1HolderPct * 100).toFixed(0)}%`);
     }
 
-    // Buy/sell ratio bonus
-    if (analysis.buyCount > 0 && analysis.sellCount === 0) {
+    // MCap entry penalty — buying high = catching the top
+    if (analysis.currentMarketCapSOL > 80) {
+      adjusted -= 10;
+      reasons.push(`High MCap entry: ${analysis.currentMarketCapSOL.toFixed(0)} SOL`);
+    }
+
+    // Holder count bonus/penalty
+    if (analysis.holderAnalysis.totalHolders < 3) {
+      adjusted -= 10;
+      reasons.push(`Only ${analysis.holderAnalysis.totalHolders} holder(s) — no diversity`);
+    } else if (analysis.holderAnalysis.totalHolders >= 10) {
+      adjusted += 10;
+      reasons.push(`Good holder diversity: ${analysis.holderAnalysis.totalHolders}`);
+    }
+
+    // Buy/sell ratio — healthy market has some sells
+    if (analysis.buyCount > analysis.sellCount * 3 && analysis.sellCount > 0) {
       adjusted += 5;
-      reasons.push('All buys, no sells');
-    } else if (analysis.buyCount > analysis.sellCount * 3) {
-      adjusted += 3;
+      reasons.push('Strong buy/sell ratio');
+    } else if (analysis.sellCount > analysis.buyCount) {
+      adjusted -= 5;
     }
 
     adjusted = Math.max(0, Math.min(100, adjusted));
 
     // === DECISION ===
 
-    if (adjusted >= 65) {
+    if (adjusted >= 70) {
       const amount = this.calculatePositionSize(adjusted, analysis.currentMarketCapSOL);
       return { action: 'buy', confidence: adjusted, reasons, suggestedAmountSOL: amount };
     }
 
-    if (adjusted >= 45) {
+    if (adjusted >= 55) {
       const amount = this.calculatePositionSize(adjusted, analysis.currentMarketCapSOL) * 0.5;
       return {
         action: 'buy',
@@ -174,7 +192,7 @@ export class SniperStrategy {
       };
     }
 
-    if (adjusted >= 30) {
+    if (adjusted >= 35) {
       return { action: 'watch', confidence: adjusted, reasons: [...reasons, 'Watching'] };
     }
 

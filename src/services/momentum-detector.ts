@@ -185,17 +185,29 @@ export class MomentumDetector {
       reasons.push(`Buy streak: ${data.consecutiveBuys}`);
     }
 
-    // Don't chase pumps already 3x+
+    // Don't chase pumps — SPCX was 3x when we bought and crashed immediately
     if (data.priceMultiplier > 3) {
-      score -= 20;
-      reasons.push(`Already ${data.priceMultiplier.toFixed(1)}x — risky entry`);
-    } else if (data.priceMultiplier > 1.5) {
-      score += 5;
-      reasons.push(`Price up ${data.priceMultiplier.toFixed(1)}x`);
+      score -= 30;
+      reasons.push(`Already ${data.priceMultiplier.toFixed(1)}x — late entry, high rug risk`);
+    } else if (data.priceMultiplier > 2) {
+      score -= 10;
+      reasons.push(`Price up ${data.priceMultiplier.toFixed(1)}x — elevated entry`);
+    } else if (data.priceMultiplier > 1.3) {
+      score += 10;
+      reasons.push(`Price up ${data.priceMultiplier.toFixed(1)}x — healthy growth`);
+    }
+
+    // Sustained volume (not just one spike) — require activity spread over time
+    if (data.trades.length >= 3) {
+      const timeRange = data.trades[data.trades.length - 1].timestamp - data.trades[0].timestamp;
+      if (timeRange < 3000 && data.trades.length > 5) {
+        score -= 15;
+        reasons.push('All trades in <3s burst — likely coordinated');
+      }
     }
 
     score = Math.max(0, Math.min(100, score));
-    const shouldBuy = score >= 50; // lowered from 60
+    const shouldBuy = score >= 55;
 
     return { score, shouldBuy, reasons };
   }
