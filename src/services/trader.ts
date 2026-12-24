@@ -25,11 +25,12 @@ export class Trader {
   private readonly COOLDOWN_MS = 10 * 60 * 1000; // 10 min cooldown after streak
 
   // --- Scalp + ride profit taking (adaptive) ---
-  private scalpTake1 = 1.15;             // faster first profit lock
-  private scalpTake2 = 1.5;              // second take lowered too
-  private readonly TRAILING_STOP_ACTIVATION = 1.1;   // activate trailing earlier
-  private readonly TRAILING_STOP_PERCENTAGE = 0.15;   // tighter trail
-  private readonly SCALP_TIMEOUT_MS = 45_000;         // faster timeout (was 60s)
+  private scalpTake1 = 1.12;             // micro-scalp at 12% gain
+  private scalpTake2 = 1.4;              // second take at 40%
+  private readonly TRAILING_STOP_ACTIVATION = 1.08;  // activate trailing very early
+  private readonly TRAILING_STOP_PERCENTAGE = 0.12;  // tight trail (12% from peak)
+  private readonly SCALP_TIMEOUT_MS = 30_000;        // 30s timeout — no momentum = exit fast
+  private readonly FAST_EXIT_MS = 15_000;            // 15s micro-rug check
 
   updateScalpTargets(take1: number, take2: number): void {
     this.scalpTake1 = take1;
@@ -423,17 +424,24 @@ export class Trader {
         continue;
       }
 
-      // 2) Scalp take 1: sell 30% at 1.3x
+      // 2) Fast exit: if dropping fast in first 15s, micro-rug
+      if (ageMs > this.FAST_EXIT_MS && ageMs < this.SCALP_TIMEOUT_MS && pos.profitMultiplier < 0.93) {
+        logger.info({ symbol: pos.symbol, mult: pos.profitMultiplier.toFixed(2), ageMs }, 'FAST EXIT — micro-rug');
+        exits.push({ position: pos, reason: 'stop_loss' });
+        continue;
+      }
+
+      // 3) Scalp take 1: sell 25% at ~12% gain
       if (pos.partialStage < 1 && pos.profitMultiplier >= this.scalpTake1) {
-        exits.push({ position: pos, reason: 'partial_profit', partial: true, pctToSell: 0.3, stage: 1 });
+        exits.push({ position: pos, reason: 'partial_profit', partial: true, pctToSell: 0.25, stage: 1 });
       }
 
-      // 3) Scalp take 2: sell 30% more at 1.7x
+      // 4) Scalp take 2: sell 25% more at ~40% gain
       if (pos.partialStage === 1 && pos.profitMultiplier >= this.scalpTake2) {
-        exits.push({ position: pos, reason: 'partial_profit', partial: true, pctToSell: 0.3, stage: 2 });
+        exits.push({ position: pos, reason: 'partial_profit', partial: true, pctToSell: 0.25, stage: 2 });
       }
 
-      // 4) Trailing stop: activates above 1.2x, trails 20% from peak
+      // 5) Trailing stop: activates very early (1.08x), trails 12% from peak
       if (pos.peakMultiplier >= this.TRAILING_STOP_ACTIVATION) {
         const trailingThreshold = pos.peakMultiplier * (1 - this.TRAILING_STOP_PERCENTAGE);
         if (pos.profitMultiplier <= trailingThreshold) {
@@ -442,16 +450,16 @@ export class Trader {
         }
       }
 
-      // 5) Stop loss — tighter after partial sell (breakeven protection)
+      // 6) Stop loss — tighter after partial sell (breakeven protection)
       const stopLevel = pos.partialStage >= 1
-        ? 0.98   // breakeven stop after first take (allow 2% slippage)
+        ? 0.98   // breakeven stop after first take
         : (1 - config.bot.stopLossPercentage);
       if (pos.profitMultiplier <= stopLevel) {
         exits.push({ position: pos, reason: 'stop_loss' });
         continue;
       }
 
-      // 6) Scalp timeout: if no meaningful growth after timeout, close
+      // 7) Scalp timeout: 30s — if no meaningful growth, close
       if (ageMs > this.SCALP_TIMEOUT_MS && pos.partialStage === 0) {
         if (pos.profitMultiplier < 1.05) {
           exits.push({ position: pos, reason: 'scalp_timeout' });
@@ -459,8 +467,8 @@ export class Trader {
         }
       }
 
-      // 7) Timeout: close after 10 min if below 1.5x (keep capital moving)
-      if (ageMs > 10 * 60 * 1000 && pos.profitMultiplier < 1.5) {
+      // 8) Timeout: close after 5 min if below 1.3x (keep capital moving faster)
+      if (ageMs > 5 * 60 * 1000 && pos.profitMultiplier < 1.3) {
         exits.push({ position: pos, reason: 'timeout' });
       }
     }

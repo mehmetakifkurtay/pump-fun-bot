@@ -362,14 +362,20 @@ export class BotEngine {
     }, `EVAL: ${decision.action.toUpperCase()}`);
 
     if (decision.action === 'buy') {
-      // Price trend check: if 3+ trades, only buy if price not crashing
+      // Price trend check: require upward momentum to enter
       const trendTrades = this.tradeHistory.get(event.mint) ?? [];
       if (trendTrades.length >= 3) {
         const recentMcaps = trendTrades.slice(-5).map(t => t.marketCapSol);
         const firstMcap = recentMcaps[0];
         const lastMcap = recentMcaps[recentMcaps.length - 1];
+        // Skip if crashing (> 20% drop)
         if (lastMcap < firstMcap * 0.8) {
-          logger.info({ symbol: analysis.symbol, firstMcap: firstMcap.toFixed(1), lastMcap: lastMcap.toFixed(1) }, 'Price crashing — skipping buy');
+          logger.info({ symbol: analysis.symbol, firstMcap: firstMcap.toFixed(1), lastMcap: lastMcap.toFixed(1) }, 'Price crashing — skip');
+          return;
+        }
+        // Only buy if MCap is rising (last > first) or at least flat
+        if (lastMcap < firstMcap * 0.95) {
+          logger.info({ symbol: analysis.symbol, firstMcap: firstMcap.toFixed(1), lastMcap: lastMcap.toFixed(1) }, 'No upward momentum — skip');
           return;
         }
       }
