@@ -24,12 +24,17 @@ export class Trader {
   private cooldownUntil = 0;
   private readonly COOLDOWN_MS = 10 * 60 * 1000; // 10 min cooldown after streak
 
-  // --- Scalp + ride profit taking ---
-  private readonly SCALP_TAKE_1 = 1.3;              // sell 30% at 1.3x
-  private readonly SCALP_TAKE_2 = 1.7;              // sell 30% more at 1.7x
-  private readonly TRAILING_STOP_ACTIVATION = 1.2;   // activate trailing stop at 1.2x
-  private readonly TRAILING_STOP_PERCENTAGE = 0.20;   // trail by 20% from peak (tighter)
-  private readonly SCALP_TIMEOUT_MS = 60_000;        // force close after 60s if < 1.1x
+  // --- Scalp + ride profit taking (adaptive) ---
+  private scalpTake1 = 1.3;
+  private scalpTake2 = 1.7;
+  private readonly TRAILING_STOP_ACTIVATION = 1.2;
+  private readonly TRAILING_STOP_PERCENTAGE = 0.20;
+  private readonly SCALP_TIMEOUT_MS = 60_000;
+
+  updateScalpTargets(take1: number, take2: number): void {
+    this.scalpTake1 = take1;
+    this.scalpTake2 = take2;
+  }
 
   getState(): BotState {
     return { ...this.state };
@@ -419,12 +424,12 @@ export class Trader {
       }
 
       // 2) Scalp take 1: sell 30% at 1.3x
-      if (pos.partialStage < 1 && pos.profitMultiplier >= this.SCALP_TAKE_1) {
+      if (pos.partialStage < 1 && pos.profitMultiplier >= this.scalpTake1) {
         exits.push({ position: pos, reason: 'partial_profit', partial: true, pctToSell: 0.3, stage: 1 });
       }
 
       // 3) Scalp take 2: sell 30% more at 1.7x
-      if (pos.partialStage === 1 && pos.profitMultiplier >= this.SCALP_TAKE_2) {
+      if (pos.partialStage === 1 && pos.profitMultiplier >= this.scalpTake2) {
         exits.push({ position: pos, reason: 'partial_profit', partial: true, pctToSell: 0.3, stage: 2 });
       }
 

@@ -40,6 +40,7 @@ export class PumpLogStream extends EventEmitter {
   private watchedTokens = new Map<string, WatchedToken>();
   private pollQueue: string[] = [];
   private currentPollIndex = 0;
+  private urgentMints = new Set<string>();
 
   constructor(pollIntervalMs?: number) {
     super();
@@ -76,7 +77,13 @@ export class PumpLogStream extends EventEmitter {
 
   unwatchToken(mint: string): void {
     this.watchedTokens.delete(mint);
+    this.urgentMints.delete(mint);
     this.rebuildQueue();
+  }
+
+  setUrgent(mint: string, urgent: boolean): void {
+    if (urgent) this.urgentMints.add(mint);
+    else this.urgentMints.delete(mint);
   }
 
   private rebuildQueue(): void {
@@ -102,15 +109,25 @@ export class PumpLogStream extends EventEmitter {
       return;
     }
 
-    // Poll up to N tokens per cycle (round-robin)
+    // Poll up to N tokens per cycle — urgent tokens first
     const isPremium = rpcManager.hasPremiumRpc();
     const tokensPerCycle = isPremium ? 3 : 1;
     const tokensToPoll: WatchedToken[] = [];
 
-    for (let i = 0; i < Math.min(tokensPerCycle, this.pollQueue.length); i++) {
-      const mint = this.pollQueue[this.currentPollIndex];
-      const watched = this.watchedTokens.get(mint);
+    // Always poll urgent tokens first (open positions)
+    for (const urgentMint of this.urgentMints) {
+      const watched = this.watchedTokens.get(urgentMint);
       if (watched) tokensToPoll.push(watched);
+    }
+
+    // Fill remaining slots with round-robin
+    const remaining = tokensPerCycle - tokensToPoll.length;
+    for (let i = 0; i < Math.min(remaining, this.pollQueue.length); i++) {
+      const mint = this.pollQueue[this.currentPollIndex];
+      if (!this.urgentMints.has(mint)) {
+        const watched = this.watchedTokens.get(mint);
+        if (watched) tokensToPoll.push(watched);
+      }
       this.currentPollIndex = (this.currentPollIndex + 1) % this.pollQueue.length;
     }
 
@@ -136,7 +153,10 @@ export class PumpLogStream extends EventEmitter {
     }
 
     if (this.polling) {
-      this.pollTimer = setTimeout(() => this.poll(), this.pollIntervalMs);
+      const interval = this.urgentMints.size > 0
+        ? Math.min(1000, this.pollIntervalMs)
+        : this.pollIntervalMs;
+      this.pollTimer = setTimeout(() => this.poll(), interval);
     }
   }
 

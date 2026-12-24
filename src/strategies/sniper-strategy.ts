@@ -84,6 +84,15 @@ export class SniperStrategy {
     socialScore: number,
     momentumReasons: string[],
     creatorTrust: number,
+    adaptive?: {
+      themeBonus: number;
+      themePenalty: number;
+      themes: string[];
+      penaltyReasons: string[];
+      buyThreshold: number;
+      fullBuyThreshold: number;
+      positionSizeMultiplier: number;
+    },
   ): StrategyDecision {
     const reasons: string[] = [];
 
@@ -163,17 +172,33 @@ export class SniperStrategy {
       adjusted -= 5;
     }
 
+    // Theme bonus/penalty from trending theme detector
+    if (adaptive) {
+      if (adaptive.themeBonus > 0) {
+        adjusted += adaptive.themeBonus;
+        reasons.push(`Trending theme: ${adaptive.themes.join(', ')} (+${adaptive.themeBonus})`);
+      }
+      if (adaptive.themePenalty < 0) {
+        adjusted += adaptive.themePenalty;
+        reasons.push(`Rug pattern: ${adaptive.penaltyReasons.join(', ')} (${adaptive.themePenalty})`);
+      }
+    }
+
     adjusted = Math.max(0, Math.min(100, adjusted));
 
-    // === DECISION ===
+    // === DECISION (thresholds adapt to win rate) ===
 
-    if (adjusted >= 60) {
-      const amount = this.calculatePositionSize(adjusted, analysis.currentMarketCapSOL);
+    const fullThreshold = adaptive?.fullBuyThreshold ?? 60;
+    const scalpThreshold = adaptive?.buyThreshold ?? 45;
+    const sizeMult = adaptive?.positionSizeMultiplier ?? 1.0;
+
+    if (adjusted >= fullThreshold) {
+      const amount = this.calculatePositionSize(adjusted, analysis.currentMarketCapSOL) * sizeMult;
       return { action: 'buy', confidence: adjusted, reasons, suggestedAmountSOL: amount };
     }
 
-    if (adjusted >= 45) {
-      const amount = this.calculatePositionSize(adjusted, analysis.currentMarketCapSOL) * 0.5;
+    if (adjusted >= scalpThreshold) {
+      const amount = this.calculatePositionSize(adjusted, analysis.currentMarketCapSOL) * 0.5 * sizeMult;
       return {
         action: 'buy',
         confidence: adjusted,

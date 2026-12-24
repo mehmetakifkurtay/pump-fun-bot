@@ -10,6 +10,8 @@ import { SniperStrategy } from './strategies/sniper-strategy.js';
 import { DataRecorder } from './services/data-recorder.js';
 import { RugDetector } from './services/rug-detector.js';
 import { CreatorTracker } from './services/creator-tracker.js';
+import { ThemeDetector } from './services/theme-detector.js';
+import { AdaptiveParams } from './services/adaptive-params.js';
 import { rpcManager } from './services/rpc-manager.js';
 import type { TokenCreationEvent, TradeEvent, TokenAnalysis, HolderAnalysis } from './types/index.js';
 
@@ -24,12 +26,18 @@ export class BotEngine {
   private recorder: DataRecorder;
   private rugDetector: RugDetector;
   private creatorTracker: CreatorTracker;
+  private themeDetector: ThemeDetector;
+  private adaptiveParams: AdaptiveParams;
 
   // Trade data for offline analysis
   private tradeHistory = new Map<string, TradeEvent[]>();
   private tokenEvents = new Map<string, TokenCreationEvent>();
   private watchedTokens = new Set<string>();
   private readonly MAX_WATCHED = 50;
+
+  // Momentum spike tracking for re-evaluation
+  private lastEvalTime = new Map<string, number>();
+  private volumeSnapshots = new Map<string, { vol: number; ts: number }>();
 
   private positionCheckInterval: NodeJS.Timeout | null = null;
   private cleanupInterval: NodeJS.Timeout | null = null;
@@ -56,6 +64,8 @@ export class BotEngine {
     this.recorder = new DataRecorder();
     this.rugDetector = new RugDetector();
     this.creatorTracker = new CreatorTracker();
+    this.themeDetector = new ThemeDetector();
+    this.adaptiveParams = new AdaptiveParams();
 
     // Wire rug detection — emergency sell
     this.rugDetector.onAlert(alert => {
@@ -126,10 +136,17 @@ export class BotEngine {
       this.creatorTracker.cleanup();
     }, 30_000);
 
-    // Status every 60s
+    // Status every 60s + sync adaptive params
     this.statusInterval = setInterval(() => {
+      // Sync adaptive scalp targets to trader
+      this.trader.updateScalpTargets(
+        this.adaptiveParams.scalpTake1,
+        this.adaptiveParams.scalpTake2,
+      );
+
       const state = this.trader.getState();
       const creatorStats = this.creatorTracker.getStats();
+      const adaptStats = this.adaptiveParams.getStats();
       logger.info({
         tokens: `${this.stats.tokensPassed}/${this.stats.tokensTotal}`,
         trades: this.stats.tradesProcessed,
@@ -139,6 +156,9 @@ export class BotEngine {
         profit: `${state.monthlyProfitSOL.toFixed(4)} SOL`,
         spammers: creatorStats.spammers,
         cooldown: this.trader.isOnCooldown(),
+        winRate: adaptStats.recentTrades > 0 ? `${(adaptStats.winRate * 100).toFixed(0)}%` : 'N/A',
+        buyThreshold: this.adaptiveParams.buyThreshold,
+        posMultiplier: this.adaptiveParams.positionSizeMultiplier.toFixed(2),
       }, 'Status');
     }, 60_000);
 
@@ -232,6 +252,11 @@ export class BotEngine {
     if (this.trader.getOpenPositions().some(p => p.mint === trade.mint)) {
       this.checkPositions();
     }
+
+    // Momentum spike re-evaluation: if volume doubled in last 5s, re-evaluate immediately
+    if (!this.trader.getOpenPositions().some(p => p.mint === trade.mint)) {
+      this.checkMomentumSpike(trade);
+    }
   }
 
   private async evaluateToken(event: TokenCreationEvent, phase: 'early' | 'full'): Promise<void> {
@@ -263,13 +288,25 @@ export class BotEngine {
     // Creator trust
     const creatorEval = this.creatorTracker.evaluate(event.creator);
 
-    // Strategy
+    // Theme bonus
+    const themeResult = this.themeDetector.evaluate(event.name, event.symbol);
+
+    // Strategy (with adaptive params and theme)
     const decision = this.strategy.evaluate(
       analysis,
       momentumResult.score,
       socialScore,
       momentumResult.reasons,
       creatorEval.trustScore,
+      {
+        themeBonus: themeResult.bonus,
+        themePenalty: themeResult.penalty,
+        themes: themeResult.themes,
+        penaltyReasons: themeResult.penaltyReasons,
+        buyThreshold: this.adaptiveParams.buyThreshold,
+        fullBuyThreshold: this.adaptiveParams.fullBuyThreshold,
+        positionSizeMultiplier: this.adaptiveParams.positionSizeMultiplier,
+      },
     );
 
     this.recorder.recordDecision(event.mint, {
@@ -294,29 +331,26 @@ export class BotEngine {
       volume: analysis.volumeSOL.toFixed(2),
       mcap: analysis.currentMarketCapSOL.toFixed(1),
       reasons: decision.reasons.slice(0, 3),
+      themes: themeResult.themes.length > 0 ? themeResult.themes : undefined,
     }, `EVAL: ${decision.action.toUpperCase()}`);
 
     if (decision.action === 'buy') {
-      // Early phase: only buy if STRONG signal (score >= 65 + 3 holders + 3 buyers + no rug)
+      // Early phase: strong signal required
       if (phase === 'early') {
         const strongSignal = decision.confidence >= 55
           && analysis.holderAnalysis.totalHolders >= 2
-          && analysis.uniqueBuyers >= 2;
+          && analysis.uniqueBuyers >= 1;
         if (!strongSignal) {
-          logger.info({ symbol: analysis.symbol, score: Math.round(decision.confidence), holders: analysis.holderAnalysis.totalHolders }, 'Early eval — waiting for full eval');
+          logger.info({ symbol: analysis.symbol, score: Math.round(decision.confidence), holders: analysis.holderAnalysis.totalHolders, buyers: analysis.uniqueBuyers }, 'Early eval — waiting for full eval');
           return;
         }
         logger.info({ symbol: analysis.symbol, score: Math.round(decision.confidence) }, 'EARLY BUY — strong signal');
       }
 
-      // Full phase: require minimum 2 holders and 2 unique buyers
+      // Full phase: require minimum holders
       if (phase === 'full') {
         if (analysis.holderAnalysis.totalHolders < 2) {
           logger.info({ symbol: analysis.symbol, holders: analysis.holderAnalysis.totalHolders }, 'Too few holders — skipping');
-          return;
-        }
-        if (analysis.uniqueBuyers < 2) {
-          logger.info({ symbol: analysis.symbol, uniqueBuyers: analysis.uniqueBuyers }, 'Too few unique buyers — skipping');
           return;
         }
       }
@@ -324,6 +358,9 @@ export class BotEngine {
       this.stats.buySignals++;
 
       const position = await this.trader.executeBuy(analysis);
+      if (position) {
+        this.logStream.setUrgent(position.mint, true);
+      }
       if (position && this.trader.hasReachedTarget()) {
         logger.info('MONTHLY TARGET REACHED! Stopping bot.');
         this.stop();
@@ -336,12 +373,18 @@ export class BotEngine {
   private offlineAnalyze(event: TokenCreationEvent, trades: TradeEvent[]): TokenAnalysis {
     const buys = trades.filter(t => t.txType === 'buy');
     const sells = trades.filter(t => t.txType === 'sell');
-    const uniqueBuyers = new Set(buys.map(t => t.traderPublicKey)).size;
+    const buyerSet = new Set(buys.map(t => t.traderPublicKey));
+    if ((event.initialBuySOL ?? 0) > 0) buyerSet.add(event.creator);
+    const uniqueBuyers = buyerSet.size;
     const uniqueSellers = new Set(sells.map(t => t.traderPublicKey)).size;
     const volumeSOL = trades.reduce((s, t) => s + t.solAmount, 0);
     const latestTrade = trades[trades.length - 1];
 
     const balances = new Map<string, number>();
+    // Creator always holds if initial buy > 0
+    if ((event.initialBuySOL ?? 0) > 0) {
+      balances.set(event.creator, 1);
+    }
     for (const t of trades) {
       const cur = balances.get(t.traderPublicKey) ?? 0;
       balances.set(t.traderPublicKey, t.txType === 'buy' ? cur + t.tokenAmount : Math.max(0, cur - t.tokenAmount));
@@ -451,6 +494,16 @@ export class BotEngine {
 
       this.trader.executeSell(position, reason).then(success => {
         if (success) {
+          const profit = position.currentValueSOL - position.solInvested + position.partialSoldAmount;
+          this.adaptiveParams.recordTrade({
+            mint: position.mint,
+            symbol: position.symbol,
+            profitSOL: profit,
+            multiplier: position.profitMultiplier,
+            holdTimeMs: Date.now() - position.entryTimestamp,
+            confidence: 0,
+            timestamp: Date.now(),
+          });
           this.stopWatching(position.mint);
           if (this.trader.hasReachedTarget()) {
             logger.info('MONTHLY TARGET REACHED! Stopping bot.');
@@ -461,10 +514,40 @@ export class BotEngine {
     }
   }
 
+  private checkMomentumSpike(trade: TradeEvent): void {
+    const snapshot = this.volumeSnapshots.get(trade.mint);
+    const now = Date.now();
+    const trades = this.tradeHistory.get(trade.mint);
+    if (!trades || trades.length < 2) return;
+
+    const recentVol = trades
+      .filter(t => t.timestamp > now - 5000)
+      .reduce((s, t) => s + t.solAmount, 0);
+
+    if (snapshot) {
+      const timeDiff = now - snapshot.ts;
+      if (timeDiff > 3000 && recentVol > snapshot.vol * 2 && recentVol > 0.5) {
+        const lastEval = this.lastEvalTime.get(trade.mint) ?? 0;
+        if (now - lastEval > 5000) {
+          const event = this.tokenEvents.get(trade.mint);
+          if (event) {
+            logger.info({ symbol: event.symbol, recentVol: recentVol.toFixed(2) }, 'MOMENTUM SPIKE — re-evaluating');
+            this.lastEvalTime.set(trade.mint, now);
+            this.evaluateToken(event, 'full');
+          }
+        }
+      }
+    }
+
+    this.volumeSnapshots.set(trade.mint, { vol: recentVol, ts: now });
+  }
+
   private stopWatching(mint: string): void {
     this.watchedTokens.delete(mint);
     this.tradeHistory.delete(mint);
     this.tokenEvents.delete(mint);
+    this.lastEvalTime.delete(mint);
+    this.volumeSnapshots.delete(mint);
     this.stream.unsubscribeFromTokenTrades(mint);
     this.logStream.unwatchToken(mint);
     this.social.untrackToken(mint);
