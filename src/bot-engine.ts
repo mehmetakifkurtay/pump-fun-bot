@@ -238,7 +238,8 @@ export class BotEngine {
       creatorTrust: creatorEval.trustScore,
     }, 'Watching token');
 
-    // Evaluate faster: 10s (early), 25s and 50s (full buy windows)
+    // Ultra-early at 5s for very strong signals, then 10s, 25s, 50s
+    setTimeout(() => this.evaluateToken(event, 'ultra'), 5_000);
     setTimeout(() => this.evaluateToken(event, 'early'), 10_000);
     setTimeout(() => this.evaluateToken(event, 'full'), 25_000);
     setTimeout(() => this.evaluateToken(event, 'full'), 50_000);
@@ -286,7 +287,7 @@ export class BotEngine {
     }
   }
 
-  private async evaluateToken(event: TokenCreationEvent, phase: 'early' | 'full'): Promise<void> {
+  private async evaluateToken(event: TokenCreationEvent, phase: 'ultra' | 'early' | 'full'): Promise<void> {
     // Don't re-evaluate if we already have a position
     if (this.trader.getOpenPositions().some(p => p.mint === event.mint)) return;
     if (!this.watchedTokens.has(event.mint)) return;
@@ -297,9 +298,9 @@ export class BotEngine {
       return;
     }
 
-    // Token age gate: only enter tokens younger than 90s (freshest momentum)
+    // Token age gate: only enter tokens younger than 120s (freshest momentum)
     const tokenAge = Date.now() - (event.timestamp || Date.now());
-    if (tokenAge > 90_000) {
+    if (tokenAge > 120_000) {
       logger.debug({ symbol: event.symbol, ageSec: (tokenAge / 1000).toFixed(0) }, 'Token too old');
       return;
     }
@@ -389,6 +390,14 @@ export class BotEngine {
     }, `EVAL: ${decision.action.toUpperCase()}`);
 
     if (decision.action === 'buy') {
+      // Buy pressure check: last 10 trades must have > 40% buys (only when enough data)
+      const recentTrades = trades.slice(-10);
+      const recentBuys = recentTrades.filter(t => t.txType === 'buy').length;
+      if (recentTrades.length >= 6 && recentBuys < recentTrades.length * 0.4) {
+        logger.info({ symbol: analysis.symbol, buys: recentBuys, total: recentTrades.length }, 'Weak buy pressure — skip');
+        return;
+      }
+
       // Price trend check: require upward momentum to enter
       const trendTrades = this.tradeHistory.get(event.mint) ?? [];
       if (trendTrades.length >= 3) {
@@ -414,7 +423,17 @@ export class BotEngine {
         return;
       }
 
-      // Early phase: strong signal required
+      // Ultra-early: extremely strong signals only (5s)
+      if (phase === 'ultra') {
+        const ultraStrong = decision.confidence >= 65
+          && analysis.safetyScore >= 60
+          && analysis.uniqueBuyers >= 2
+          && analysis.volumeSOL >= 0.5;
+        if (!ultraStrong) return;
+        logger.info({ symbol: analysis.symbol, score: Math.round(decision.confidence), safety: analysis.safetyScore }, 'ULTRA-EARLY BUY — very strong signal at 5s');
+      }
+
+      // Early phase: strong signal required (10s)
       if (phase === 'early') {
         const strongSignal = decision.confidence >= 55
           && analysis.holderAnalysis.totalHolders >= 2

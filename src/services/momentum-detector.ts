@@ -13,6 +13,8 @@ interface TokenMomentum {
   consecutiveBuys: number;
   priceMultiplier: number;
   bundledBuys: boolean;
+  dipRecovery: boolean;
+  tradeVelocity: number;
 }
 
 export class MomentumDetector {
@@ -33,6 +35,8 @@ export class MomentumDetector {
       consecutiveBuys: 0,
       priceMultiplier: 1,
       bundledBuys: false,
+      dipRecovery: false,
+      tradeVelocity: 0,
     });
   }
 
@@ -93,8 +97,13 @@ export class MomentumDetector {
       data.priceMultiplier = firstMcap > 0 ? lastMcap / firstMcap : 1;
     }
 
+    // Trade velocity (trades per second)
+    data.tradeVelocity = trades.length / Math.max(1, timeSpanMs / 1000);
+
+    // Dip & recover detection: price dropped 15%+ then recovered
+    data.dipRecovery = this.detectDipRecovery(trades);
+
     // Bundled buy detection: multiple buys within 2 seconds from different wallets
-    // but same block = likely bot/insider using multiple wallets
     data.bundledBuys = this.detectBundledBuys(buys);
   }
 
@@ -118,6 +127,16 @@ export class MomentumDetector {
       }
     }
     return false;
+  }
+
+  private detectDipRecovery(trades: TradeEvent[]): boolean {
+    if (trades.length < 5) return false;
+    const mcaps = trades.map(t => t.marketCapSol);
+    const peak = Math.max(...mcaps.slice(0, -2));
+    const trough = Math.min(...mcaps.slice(Math.floor(mcaps.length / 3)));
+    const current = mcaps[mcaps.length - 1];
+    // Dipped 15%+ from peak, then recovered to within 5% of peak
+    return trough < peak * 0.85 && current > peak * 0.95;
   }
 
   evaluateMomentum(mint: string): {
@@ -183,6 +202,20 @@ export class MomentumDetector {
     } else if (data.consecutiveBuys > 3) {
       score += 10;
       reasons.push(`Buy streak: ${data.consecutiveBuys}`);
+    }
+
+    // Dip & recovery: strong organic support signal
+    if (data.dipRecovery) {
+      score += 15;
+      reasons.push('Dip recovered — organic support');
+    }
+
+    // High trade velocity: viral interest
+    if (data.tradeVelocity > 0.5) {
+      score += 10;
+      reasons.push(`High trade velocity: ${data.tradeVelocity.toFixed(1)}/s`);
+    } else if (data.tradeVelocity > 0.2) {
+      score += 5;
     }
 
     // Don't chase pumps — SPCX was 3x when we bought and crashed immediately

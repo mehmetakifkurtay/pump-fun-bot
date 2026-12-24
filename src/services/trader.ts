@@ -441,9 +441,18 @@ export class Trader {
         exits.push({ position: pos, reason: 'partial_profit', partial: true, pctToSell: 0.25, stage: 2 });
       }
 
-      // 5) Trailing stop: activates very early (1.08x), trails 12% from peak
+      // 4b) Scalp take 3: sell half of remainder at 3x (moonbag the rest)
+      if (pos.partialStage === 2 && pos.profitMultiplier >= 3.0) {
+        exits.push({ position: pos, reason: 'partial_profit', partial: true, pctToSell: 0.5, stage: 3 });
+      }
+
+      // 5) Dynamic trailing stop: wider trail for strong momentum, tighter for weak
       if (pos.peakMultiplier >= this.TRAILING_STOP_ACTIVATION) {
-        const trailingThreshold = pos.peakMultiplier * (1 - this.TRAILING_STOP_PERCENTAGE);
+        // If peak > 2x, give more room (18% trail); if < 1.5x, tight (10%)
+        const dynamicTrail = pos.peakMultiplier >= 2.0 ? 0.18
+          : pos.peakMultiplier >= 1.5 ? 0.15
+          : this.TRAILING_STOP_PERCENTAGE;
+        const trailingThreshold = pos.peakMultiplier * (1 - dynamicTrail);
         if (pos.profitMultiplier <= trailingThreshold) {
           exits.push({ position: pos, reason: 'trailing_stop' });
           continue;
