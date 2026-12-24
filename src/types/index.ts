@@ -88,6 +88,8 @@ export interface Position {
   currentValueSOL: number;
   profitMultiplier: number;   // current_value / invested
   peakMultiplier: number;     // highest multiplier reached (for trailing stop)
+  lowestMultiplier: number;   // lowest multiplier reached (for recovery detection)
+  recovered: boolean;         // true if position dipped and recovered
   entryTimestamp: number;
   status: 'open' | 'closed' | 'pending';
   partialSold: boolean;       // true if any partial sold

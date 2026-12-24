@@ -25,12 +25,15 @@ export class AdaptiveParams {
   private _positionSizeMultiplier = 1.0;
   private _scalpTake1 = 1.3;
   private _scalpTake2 = 1.7;
+  private _marketCooldownUntil = 0;
 
   get buyThreshold(): number { return this._buyThreshold; }
   get fullBuyThreshold(): number { return this._fullBuyThreshold; }
   get positionSizeMultiplier(): number { return this._positionSizeMultiplier; }
   get scalpTake1(): number { return this._scalpTake1; }
   get scalpTake2(): number { return this._scalpTake2; }
+  get isMarketCooldown(): boolean { return Date.now() < this._marketCooldownUntil; }
+  get cooldownRemainingMs(): number { return Math.max(0, this._marketCooldownUntil - Date.now()); }
 
   recordTrade(record: TradeRecord): void {
     this.history.push(record);
@@ -87,6 +90,16 @@ export class AdaptiveParams {
       this._scalpTake2 = 1.7;
     }
 
+    // Market cooldown: if last 5 trades all losses, pause for 3 minutes
+    if (recent.length >= 5) {
+      const last5 = recent.slice(-5);
+      const all5Losses = last5.every(t => t.profitSOL <= 0);
+      if (all5Losses && !this.isMarketCooldown) {
+        this._marketCooldownUntil = Date.now() + 3 * 60 * 1000;
+        logger.warn({ losses: 5 }, 'MARKET COOLDOWN — 5 consecutive losses, pausing 3 min');
+      }
+    }
+
     logger.info({
       recentTrades: recent.length,
       winRate: `${(winRate * 100).toFixed(0)}%`,
@@ -97,6 +110,7 @@ export class AdaptiveParams {
       posMultiplier: this._positionSizeMultiplier.toFixed(2),
       scalpTake1: this._scalpTake1,
       scalpTake2: this._scalpTake2,
+      cooldown: this.isMarketCooldown,
     }, 'Adaptive params updated');
   }
 

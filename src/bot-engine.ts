@@ -292,6 +292,12 @@ export class BotEngine {
     if (this.trader.getOpenPositions().some(p => p.mint === event.mint)) return;
     if (!this.watchedTokens.has(event.mint)) return;
 
+    // Market cooldown: if recent trades all losses, skip new entries
+    if (this.adaptiveParams.isMarketCooldown) {
+      logger.debug({ symbol: event.symbol, remainMs: this.adaptiveParams.cooldownRemainingMs }, 'Market cooldown — skipping');
+      return;
+    }
+
     const trades = this.tradeHistory.get(event.mint);
     if (!trades || trades.length < 1) {
       logger.debug({ symbol: event.symbol, phase, trades: trades?.length ?? 0 }, 'Eval skipped — no trades yet');
@@ -433,24 +439,36 @@ export class BotEngine {
         logger.info({ symbol: analysis.symbol, score: Math.round(decision.confidence), safety: analysis.safetyScore }, 'ULTRA-EARLY BUY — very strong signal at 5s');
       }
 
-      // Early phase: strong signal required (10s)
+      // Early phase: strong signal + minimum safety required (10s)
       if (phase === 'early') {
         const strongSignal = decision.confidence >= 55
+          && analysis.safetyScore >= 55
           && analysis.holderAnalysis.totalHolders >= 2
           && analysis.uniqueBuyers >= 1;
         if (!strongSignal) {
-          logger.info({ symbol: analysis.symbol, score: Math.round(decision.confidence), holders: analysis.holderAnalysis.totalHolders, buyers: analysis.uniqueBuyers }, 'Early eval — waiting for full eval');
+          logger.info({ symbol: analysis.symbol, score: Math.round(decision.confidence), safety: analysis.safetyScore, holders: analysis.holderAnalysis.totalHolders, buyers: analysis.uniqueBuyers }, 'Early eval — waiting for full eval');
           return;
         }
-        logger.info({ symbol: analysis.symbol, score: Math.round(decision.confidence) }, 'EARLY BUY — strong signal');
+        logger.info({ symbol: analysis.symbol, score: Math.round(decision.confidence), safety: analysis.safetyScore }, 'EARLY BUY — strong signal');
       }
 
-      // Full phase: require minimum holders
+      // Full phase: require minimum holders + safety
       if (phase === 'full') {
         if (analysis.holderAnalysis.totalHolders < 2) {
           logger.info({ symbol: analysis.symbol, holders: analysis.holderAnalysis.totalHolders }, 'Too few holders — skipping');
           return;
         }
+        if (analysis.safetyScore < 50) {
+          logger.info({ symbol: analysis.symbol, safety: analysis.safetyScore }, 'Safety too low — skipping');
+          return;
+        }
+      }
+
+      // Block duplicate symbol positions (don't double down on same-name tokens)
+      const openPositions = this.trader.getOpenPositions();
+      if (openPositions.some(p => p.symbol === analysis.symbol)) {
+        logger.info({ symbol: analysis.symbol }, 'Already have position in this symbol — skip');
+        return;
       }
 
       this.stats.buySignals++;

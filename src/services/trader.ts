@@ -112,6 +112,8 @@ export class Trader {
       currentValueSOL: amountSOL,
       profitMultiplier: 1,
       peakMultiplier: 1,
+      lowestMultiplier: 1,
+      recovered: false,
       entryTimestamp: Date.now(),
       status: 'open',
       partialSold: false,
@@ -171,6 +173,8 @@ export class Trader {
         currentValueSOL: amountSOL,
         profitMultiplier: 1,
         peakMultiplier: 1,
+        lowestMultiplier: 1,
+        recovered: false,
         entryTimestamp: Date.now(),
         status: 'open',
         partialSold: false,
@@ -405,6 +409,14 @@ export class Trader {
           if (pos.profitMultiplier > pos.peakMultiplier) {
             pos.peakMultiplier = pos.profitMultiplier;
           }
+          if (pos.profitMultiplier < pos.lowestMultiplier) {
+            pos.lowestMultiplier = pos.profitMultiplier;
+          }
+          // Recovery: dipped below 0.9x then came back above 1.0x
+          if (!pos.recovered && pos.lowestMultiplier < 0.9 && pos.profitMultiplier > 1.0) {
+            pos.recovered = true;
+            logger.info({ symbol: pos.symbol, low: pos.lowestMultiplier.toFixed(2), now: pos.profitMultiplier.toFixed(2) }, 'POSITION RECOVERED — extending patience');
+          }
         }
       }
     }
@@ -446,9 +458,20 @@ export class Trader {
         exits.push({ position: pos, reason: 'partial_profit', partial: true, pctToSell: 0.5, stage: 3 });
       }
 
-      // 5) Dynamic trailing stop: wider trail for strong momentum, tighter for weak
+      // 5) Profit lock ratchet: once you've seen high peaks, protect the gains
+      //    Peak 1.5x → floor 1.15x, Peak 2x → floor 1.5x, Peak 3x → floor 2x
+      const ratchetFloor = pos.peakMultiplier >= 3.0 ? 2.0
+        : pos.peakMultiplier >= 2.0 ? 1.5
+        : pos.peakMultiplier >= 1.5 ? 1.15
+        : 0;
+      if (ratchetFloor > 0 && pos.profitMultiplier <= ratchetFloor) {
+        logger.info({ symbol: pos.symbol, mult: pos.profitMultiplier.toFixed(2), peak: pos.peakMultiplier.toFixed(2), floor: ratchetFloor }, 'PROFIT LOCK — protecting gains');
+        exits.push({ position: pos, reason: 'trailing_stop' });
+        continue;
+      }
+
+      // 6) Dynamic trailing stop: wider trail for strong momentum, tighter for weak
       if (pos.peakMultiplier >= this.TRAILING_STOP_ACTIVATION) {
-        // If peak > 2x, give more room (18% trail); if < 1.5x, tight (10%)
         const dynamicTrail = pos.peakMultiplier >= 2.0 ? 0.18
           : pos.peakMultiplier >= 1.5 ? 0.15
           : this.TRAILING_STOP_PERCENTAGE;
@@ -459,7 +482,7 @@ export class Trader {
         }
       }
 
-      // 6) Stop loss — tighter after partial sell (breakeven protection)
+      // 7) Stop loss — tighter after partial sell (breakeven protection)
       const stopLevel = pos.partialStage >= 1
         ? 0.98   // breakeven stop after first take
         : (1 - config.bot.stopLossPercentage);
@@ -468,8 +491,9 @@ export class Trader {
         continue;
       }
 
-      // 7) Scalp timeout: 30s — if no meaningful growth, close
-      if (ageMs > this.SCALP_TIMEOUT_MS && pos.partialStage === 0) {
+      // 7) Scalp timeout: 30s — give recovered positions double time
+      const effectiveTimeout = pos.recovered ? this.SCALP_TIMEOUT_MS * 2 : this.SCALP_TIMEOUT_MS;
+      if (ageMs > effectiveTimeout && pos.partialStage === 0) {
         if (pos.profitMultiplier < 1.05) {
           exits.push({ position: pos, reason: 'scalp_timeout' });
           continue;
