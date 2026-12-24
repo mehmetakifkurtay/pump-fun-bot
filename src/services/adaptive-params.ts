@@ -16,12 +16,12 @@ export class AdaptiveParams {
   private readonly LOOKBACK_MS = 2 * 60 * 60 * 1000; // 2 hours
 
   // Base parameters
-  private baseBuyThreshold = 45;
-  private baseFullBuyThreshold = 60;
+  private baseBuyThreshold = 40;
+  private baseFullBuyThreshold = 55;
 
   // Current adjusted parameters
-  private _buyThreshold = 45;
-  private _fullBuyThreshold = 60;
+  private _buyThreshold = 40;
+  private _fullBuyThreshold = 55;
   private _positionSizeMultiplier = 1.0;
   private _scalpTake1 = 1.3;
   private _scalpTake2 = 1.7;

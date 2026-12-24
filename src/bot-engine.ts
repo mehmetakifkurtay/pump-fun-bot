@@ -335,6 +335,25 @@ export class BotEngine {
     }, `EVAL: ${decision.action.toUpperCase()}`);
 
     if (decision.action === 'buy') {
+      // Price trend check: if 3+ trades, only buy if price not crashing
+      const trendTrades = this.tradeHistory.get(event.mint) ?? [];
+      if (trendTrades.length >= 3) {
+        const recentMcaps = trendTrades.slice(-5).map(t => t.marketCapSol);
+        const firstMcap = recentMcaps[0];
+        const lastMcap = recentMcaps[recentMcaps.length - 1];
+        if (lastMcap < firstMcap * 0.8) {
+          logger.info({ symbol: analysis.symbol, firstMcap: firstMcap.toFixed(1), lastMcap: lastMcap.toFixed(1) }, 'Price crashing — skipping buy');
+          return;
+        }
+      }
+
+      // Block bundled buys with low safety (high insider risk combo)
+      const momentumData = this.momentum.getTokenData(event.mint);
+      if (momentumData?.bundledBuys && analysis.safetyScore < 60) {
+        logger.info({ symbol: analysis.symbol, safety: analysis.safetyScore }, 'Bundled buys + low safety — skipping');
+        return;
+      }
+
       // Early phase: strong signal required
       if (phase === 'early') {
         const strongSignal = decision.confidence >= 55
@@ -404,10 +423,9 @@ export class BotEngine {
       clusterCount: 0,
     };
 
-    // Safety scoring: start neutral, penalize real danger signals
-    // Rug protection comes from: holder minimum (3), early eval block, rug detector
-    // Safety score drives composite — don't let it block everything
-    let safetyScore = 50;
+    // Safety scoring: start higher base for tokens with strong initial buy
+    const initBuy = event.initialBuySOL ?? 0;
+    let safetyScore = initBuy >= 1 ? 55 : 50;
 
     // Holder count — bonus for diversity, no penalty for few (normal for new tokens)
     if (holders.length >= 10) safetyScore += 15;
