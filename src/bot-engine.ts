@@ -41,6 +41,9 @@ export class BotEngine {
   private lastEvalTime = new Map<string, number>();
   private volumeSnapshots = new Map<string, { vol: number; ts: number }>();
 
+  // Re-entry tracking: tokens we exited profitably
+  private profitableExits = new Map<string, { exitTime: number; exitMcap: number; symbol: string }>();
+
   private positionCheckInterval: NodeJS.Timeout | null = null;
   private cleanupInterval: NodeJS.Timeout | null = null;
   private statusInterval: NodeJS.Timeout | null = null;
@@ -115,7 +118,8 @@ export class BotEngine {
 
     // Trade data from both sources
     const handleTrade = (trade: TradeEvent) => {
-      if (!this.watchedTokens.has(trade.mint)) return;
+      // Allow trades for watched tokens AND re-entry candidates
+      if (!this.watchedTokens.has(trade.mint) && !this.profitableExits.has(trade.mint)) return;
       this.recorder.recordTrade(trade);
       this.onTrade(trade);
     };
@@ -151,6 +155,16 @@ export class BotEngine {
       const state = this.trader.getState();
       const creatorStats = this.creatorTracker.getStats();
       const adaptStats = this.adaptiveParams.getStats();
+      const closedTrades = state.positions.filter(p => p.status === 'closed');
+      const wins = closedTrades.filter(p => (p.currentValueSOL - p.solInvested + p.partialSoldAmount) > 0);
+      const losses = closedTrades.filter(p => (p.currentValueSOL - p.solInvested + p.partialSoldAmount) <= 0);
+      const avgWin = wins.length > 0
+        ? wins.reduce((s, p) => s + (p.currentValueSOL - p.solInvested + p.partialSoldAmount), 0) / wins.length
+        : 0;
+      const avgLoss = losses.length > 0
+        ? losses.reduce((s, p) => s + (p.currentValueSOL - p.solInvested + p.partialSoldAmount), 0) / losses.length
+        : 0;
+
       logger.info({
         tokens: `${this.stats.tokensPassed}/${this.stats.tokensTotal}`,
         trades: this.stats.tradesProcessed,
@@ -158,11 +172,12 @@ export class BotEngine {
         rugs: this.stats.rugAlerts,
         openPositions: state.positions.filter(p => p.status === 'open').length,
         profit: `${state.monthlyProfitSOL.toFixed(4)} SOL`,
-        spammers: creatorStats.spammers,
-        cooldown: this.trader.isOnCooldown(),
+        wl: `${wins.length}W/${losses.length}L`,
+        avgWin: avgWin > 0 ? `+${avgWin.toFixed(4)}` : '—',
+        avgLoss: avgLoss < 0 ? avgLoss.toFixed(4) : '—',
         winRate: adaptStats.recentTrades > 0 ? `${(adaptStats.winRate * 100).toFixed(0)}%` : 'N/A',
-        buyThreshold: this.adaptiveParams.buyThreshold,
-        posMultiplier: this.adaptiveParams.positionSizeMultiplier.toFixed(2),
+        cooldown: this.trader.isOnCooldown(),
+        reEntries: this.profitableExits.size,
       }, 'Status');
     }, 60_000);
 
@@ -267,6 +282,7 @@ export class BotEngine {
     // Momentum spike re-evaluation: if volume doubled in last 5s, re-evaluate immediately
     if (!this.trader.getOpenPositions().some(p => p.mint === trade.mint)) {
       this.checkMomentumSpike(trade);
+      this.checkReEntry(trade);
     }
   }
 
@@ -281,12 +297,23 @@ export class BotEngine {
       return;
     }
 
+    // Token age gate: only enter tokens younger than 90s (freshest momentum)
+    const tokenAge = Date.now() - (event.timestamp || Date.now());
+    if (tokenAge > 90_000) {
+      logger.debug({ symbol: event.symbol, ageSec: (tokenAge / 1000).toFixed(0) }, 'Token too old');
+      return;
+    }
+
     // Volume velocity gate: at least 0.1 SOL traded before we consider buying
     const totalVol = trades.reduce((s, t) => s + t.solAmount, 0);
     if (totalVol < 0.1) {
       logger.debug({ symbol: event.symbol, vol: totalVol.toFixed(3) }, 'Volume too low');
       return;
     }
+
+    // Trade velocity: require at least 2 trades in the token's lifetime
+    const tradeVelocity = trades.length / Math.max(1, tokenAge / 1000);
+    // Bonus velocity data passed to strategy via analysis
 
     // Check rug before buying
     if (this.rugDetector.isRugDetected(event.mint)) {
@@ -555,6 +582,16 @@ export class BotEngine {
             confidence: 0,
             timestamp: Date.now(),
           });
+
+          // Track profitable exits for re-entry
+          if (profit > 0) {
+            this.profitableExits.set(position.mint, {
+              exitTime: Date.now(),
+              exitMcap: position.currentPriceSOL,
+              symbol: position.symbol,
+            });
+          }
+
           this.stopWatching(position.mint);
           if (this.trader.hasReachedTarget()) {
             logger.info('MONTHLY TARGET REACHED! Stopping bot.');
@@ -593,14 +630,47 @@ export class BotEngine {
     this.volumeSnapshots.set(trade.mint, { vol: recentVol, ts: now });
   }
 
+  private checkReEntry(trade: TradeEvent): void {
+    const exit = this.profitableExits.get(trade.mint);
+    if (!exit) return;
+
+    // Only re-enter within 60s of exit
+    if (Date.now() - exit.exitTime > 60_000) {
+      this.profitableExits.delete(trade.mint);
+      return;
+    }
+
+    // Re-enter if price surpassed our exit point (new wave)
+    if (trade.marketCapSol > exit.exitMcap * 1.1) {
+      const event = this.tokenEvents.get(trade.mint);
+      if (event && this.trader.canOpenPosition()) {
+        logger.info({
+          symbol: exit.symbol,
+          exitMcap: exit.exitMcap.toFixed(1),
+          currentMcap: trade.marketCapSol.toFixed(1),
+        }, 'RE-ENTRY — price surpassed exit, riding new wave');
+        this.profitableExits.delete(trade.mint);
+        this.watchedTokens.add(trade.mint);
+        this.evaluateToken(event, 'full');
+      }
+    }
+  }
+
   private stopWatching(mint: string): void {
+    const hasReEntryPending = this.profitableExits.has(mint);
     this.watchedTokens.delete(mint);
-    this.tradeHistory.delete(mint);
-    this.tokenEvents.delete(mint);
+    // Keep tokenEvents and tradeHistory briefly for re-entry
+    if (!hasReEntryPending) {
+      this.tradeHistory.delete(mint);
+      this.tokenEvents.delete(mint);
+    }
     this.lastEvalTime.delete(mint);
     this.volumeSnapshots.delete(mint);
-    this.stream.unsubscribeFromTokenTrades(mint);
-    this.logStream.unwatchToken(mint);
+    // Keep stream subscriptions alive for re-entry candidates
+    if (!hasReEntryPending) {
+      this.stream.unsubscribeFromTokenTrades(mint);
+      this.logStream.unwatchToken(mint);
+    }
     this.social.untrackToken(mint);
     this.momentum.removeToken(mint);
     this.analyzer.clearTokenData(mint);

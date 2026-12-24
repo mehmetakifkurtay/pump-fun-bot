@@ -229,17 +229,17 @@ export class SniperStrategy {
   }
 
   private calculatePositionSize(confidence: number, marketCapSOL: number): number {
-    let size = config.bot.maxBuyAmountSOL;
+    const max = config.bot.maxBuyAmountSOL;
 
-    if (confidence < 80) size *= 0.7;
-    if (confidence < 60) size *= 0.5;
+    // Scale linearly: 40 score → 30% of max, 60 → 60%, 80+ → 100%
+    const scaleFactor = Math.min(1, Math.max(0.3, (confidence - 30) / 50));
+    let size = max * scaleFactor;
 
-    // Smaller position for very low mcap (more volatile)
-    if (marketCapSOL < 2) size *= 0.5;
+    // MCap sweet spot bonus (30-100 SOL = most liquid new tokens)
+    if (marketCapSOL >= 30 && marketCapSOL <= 100) size *= 1.1;
+    // Very low MCap = more volatile, reduce
+    else if (marketCapSOL < 10) size *= 0.6;
 
-    // Larger position for sweet-spot mcap
-    if (marketCapSOL >= 5 && marketCapSOL <= 20) size *= 1.2;
-
-    return Math.max(0.01, Math.min(config.bot.maxBuyAmountSOL, size));
+    return Math.max(0.01, Math.min(max, size));
   }
 }
