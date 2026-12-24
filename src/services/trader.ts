@@ -25,11 +25,11 @@ export class Trader {
   private readonly COOLDOWN_MS = 10 * 60 * 1000; // 10 min cooldown after streak
 
   // --- Scalp + ride profit taking (adaptive) ---
-  private scalpTake1 = 1.3;
-  private scalpTake2 = 1.7;
-  private readonly TRAILING_STOP_ACTIVATION = 1.2;
-  private readonly TRAILING_STOP_PERCENTAGE = 0.20;
-  private readonly SCALP_TIMEOUT_MS = 60_000;
+  private scalpTake1 = 1.15;             // faster first profit lock
+  private scalpTake2 = 1.5;              // second take lowered too
+  private readonly TRAILING_STOP_ACTIVATION = 1.1;   // activate trailing earlier
+  private readonly TRAILING_STOP_PERCENTAGE = 0.15;   // tighter trail
+  private readonly SCALP_TIMEOUT_MS = 45_000;         // faster timeout (was 60s)
 
   updateScalpTargets(take1: number, take2: number): void {
     this.scalpTake1 = take1;
@@ -442,15 +442,18 @@ export class Trader {
         }
       }
 
-      // 5) Fixed stop loss
-      if (pos.profitMultiplier <= (1 - config.bot.stopLossPercentage)) {
+      // 5) Stop loss — tighter after partial sell (breakeven protection)
+      const stopLevel = pos.partialStage >= 1
+        ? 0.98   // breakeven stop after first take (allow 2% slippage)
+        : (1 - config.bot.stopLossPercentage);
+      if (pos.profitMultiplier <= stopLevel) {
         exits.push({ position: pos, reason: 'stop_loss' });
         continue;
       }
 
-      // 6) Scalp timeout: if no meaningful growth after 60s, close to free capital
+      // 6) Scalp timeout: if no meaningful growth after timeout, close
       if (ageMs > this.SCALP_TIMEOUT_MS && pos.partialStage === 0) {
-        if (pos.profitMultiplier < 1.1) {
+        if (pos.profitMultiplier < 1.05) {
           exits.push({ position: pos, reason: 'scalp_timeout' });
           continue;
         }

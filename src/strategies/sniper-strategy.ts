@@ -92,6 +92,9 @@ export class SniperStrategy {
       buyThreshold: number;
       fullBuyThreshold: number;
       positionSizeMultiplier: number;
+      smartBuyerCount: number;
+      avgBuyerScore: number;
+      hasWhale: boolean;
     },
   ): StrategyDecision {
     const reasons: string[] = [];
@@ -181,6 +184,17 @@ export class SniperStrategy {
       if (adaptive.themePenalty < 0) {
         adjusted += adaptive.themePenalty;
         reasons.push(`Rug pattern: ${adaptive.penaltyReasons.join(', ')} (${adaptive.themePenalty})`);
+      }
+
+      // Smart wallet bonus
+      if (adaptive.smartBuyerCount > 0) {
+        const walletBonus = Math.min(15, adaptive.smartBuyerCount * 8);
+        adjusted += walletBonus;
+        reasons.push(`Smart wallets: ${adaptive.smartBuyerCount} (+${walletBonus})`);
+      }
+      if (adaptive.hasWhale) {
+        adjusted += 5;
+        reasons.push('Whale buyer detected');
       }
     }
 

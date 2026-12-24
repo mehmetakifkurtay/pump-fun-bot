@@ -12,6 +12,7 @@ import { RugDetector } from './services/rug-detector.js';
 import { CreatorTracker } from './services/creator-tracker.js';
 import { ThemeDetector } from './services/theme-detector.js';
 import { AdaptiveParams } from './services/adaptive-params.js';
+import { WalletTracker } from './services/wallet-tracker.js';
 import { rpcManager } from './services/rpc-manager.js';
 import type { TokenCreationEvent, TradeEvent, TokenAnalysis, HolderAnalysis } from './types/index.js';
 
@@ -28,6 +29,7 @@ export class BotEngine {
   private creatorTracker: CreatorTracker;
   private themeDetector: ThemeDetector;
   private adaptiveParams: AdaptiveParams;
+  private walletTracker: WalletTracker;
 
   // Trade data for offline analysis
   private tradeHistory = new Map<string, TradeEvent[]>();
@@ -66,6 +68,7 @@ export class BotEngine {
     this.creatorTracker = new CreatorTracker();
     this.themeDetector = new ThemeDetector();
     this.adaptiveParams = new AdaptiveParams();
+    this.walletTracker = new WalletTracker();
 
     // Wire rug detection — emergency sell
     this.rugDetector.onAlert(alert => {
@@ -134,6 +137,7 @@ export class BotEngine {
     this.cleanupInterval = setInterval(() => {
       this.cleanupOldTokens();
       this.creatorTracker.cleanup();
+      this.walletTracker.cleanup();
     }, 30_000);
 
     // Status every 60s + sync adaptive params
@@ -248,6 +252,13 @@ export class BotEngine {
     this.rugDetector.processTrade(trade);
     this.trader.updatePositionPrice(trade.mint, trade.marketCapSol);
 
+    // Track wallet activity
+    if (trade.txType === 'buy') {
+      this.walletTracker.recordBuy(trade.traderPublicKey, trade.mint, trade.solAmount);
+    } else {
+      this.walletTracker.recordSell(trade.traderPublicKey, trade.mint, trade.solAmount);
+    }
+
     // Check exits on every trade (critical for fast-moving stop losses)
     if (this.trader.getOpenPositions().some(p => p.mint === trade.mint)) {
       this.checkPositions();
@@ -267,6 +278,13 @@ export class BotEngine {
     const trades = this.tradeHistory.get(event.mint);
     if (!trades || trades.length < 1) {
       logger.debug({ symbol: event.symbol, phase, trades: trades?.length ?? 0 }, 'Eval skipped — no trades yet');
+      return;
+    }
+
+    // Volume velocity gate: at least 0.1 SOL traded before we consider buying
+    const totalVol = trades.reduce((s, t) => s + t.solAmount, 0);
+    if (totalVol < 0.1) {
+      logger.debug({ symbol: event.symbol, vol: totalVol.toFixed(3) }, 'Volume too low');
       return;
     }
 
@@ -291,7 +309,13 @@ export class BotEngine {
     // Theme bonus
     const themeResult = this.themeDetector.evaluate(event.name, event.symbol);
 
-    // Strategy (with adaptive params and theme)
+    // Smart wallet analysis
+    const buyerAddresses = trades
+      .filter(t => t.txType === 'buy')
+      .map(t => t.traderPublicKey);
+    const walletEval = this.walletTracker.evaluateTokenBuyers(buyerAddresses);
+
+    // Strategy (with adaptive params, theme, wallet data)
     const decision = this.strategy.evaluate(
       analysis,
       momentumResult.score,
@@ -306,6 +330,9 @@ export class BotEngine {
         buyThreshold: this.adaptiveParams.buyThreshold,
         fullBuyThreshold: this.adaptiveParams.fullBuyThreshold,
         positionSizeMultiplier: this.adaptiveParams.positionSizeMultiplier,
+        smartBuyerCount: walletEval.smartBuyerCount,
+        avgBuyerScore: walletEval.avgBuyerScore,
+        hasWhale: walletEval.hasWhale,
       },
     );
 
