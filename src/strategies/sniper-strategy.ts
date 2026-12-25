@@ -62,12 +62,26 @@ export class SniperStrategy {
     const name = event.name.toLowerCase();
     const spamPatterns = [
       /^test/i, /^aaa/i, /^asdf/i, /^qwer/i,
-      /flipto diptoo/i, // seen in live data as spam bot
+      /flipto diptoo/i,
     ];
     for (const p of spamPatterns) {
       if (p.test(event.name)) {
         return { pass: false, reasons: [`Spam name pattern: "${event.name}"`] };
       }
+    }
+
+    // Gibberish name filter: too many consonant clusters or non-ascii
+    const sym = event.symbol.toUpperCase();
+    if (sym.length > 10) {
+      return { pass: false, reasons: [`Symbol too long: "${sym}"`] };
+    }
+    // Names with 5+ consecutive consonants are likely random
+    if (/[bcdfghjklmnpqrstvwxyz]{5,}/i.test(name)) {
+      return { pass: false, reasons: [`Gibberish name: "${event.name}"`] };
+    }
+    // All numbers or single char symbol
+    if (/^\d+$/.test(sym) && sym.length > 4) {
+      return { pass: false, reasons: [`Numeric-only symbol: "${sym}"`] };
     }
 
     // Passed pre-filters

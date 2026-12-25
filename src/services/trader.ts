@@ -29,8 +29,8 @@ export class Trader {
   private scalpTake2 = 1.4;              // second take at 40%
   private readonly TRAILING_STOP_ACTIVATION = 1.08;  // activate trailing very early
   private readonly TRAILING_STOP_PERCENTAGE = 0.12;  // tight trail (12% from peak)
-  private readonly SCALP_TIMEOUT_MS = 30_000;        // 30s timeout — no momentum = exit fast
-  private readonly FAST_EXIT_MS = 15_000;            // 15s micro-rug check
+  private readonly SCALP_TIMEOUT_MS = 25_000;        // 25s timeout — cloud needs faster exits
+  private readonly FAST_EXIT_MS = 10_000;            // 10s micro-rug check (tighter for cloud)
 
   updateScalpTargets(take1: number, take2: number): void {
     this.scalpTake1 = take1;
@@ -114,6 +114,7 @@ export class Trader {
       peakMultiplier: 1,
       lowestMultiplier: 1,
       recovered: false,
+      lastTradeTime: Date.now(),
       entryTimestamp: Date.now(),
       status: 'open',
       partialSold: false,
@@ -175,6 +176,7 @@ export class Trader {
         peakMultiplier: 1,
         lowestMultiplier: 1,
         recovered: false,
+        lastTradeTime: Date.now(),
         entryTimestamp: Date.now(),
         status: 'open',
         partialSold: false,
@@ -409,6 +411,7 @@ export class Trader {
           if (pos.profitMultiplier > pos.peakMultiplier) {
             pos.peakMultiplier = pos.profitMultiplier;
           }
+          pos.lastTradeTime = Date.now();
           if (pos.profitMultiplier < pos.lowestMultiplier) {
             pos.lowestMultiplier = pos.profitMultiplier;
           }
@@ -436,8 +439,8 @@ export class Trader {
         continue;
       }
 
-      // 2) Fast exit: if dropping fast in first 15s, micro-rug
-      if (ageMs > this.FAST_EXIT_MS && ageMs < this.SCALP_TIMEOUT_MS && pos.profitMultiplier < 0.93) {
+      // 2) Fast exit: if dropping in first 10s, cut losses early
+      if (ageMs > this.FAST_EXIT_MS && ageMs < this.SCALP_TIMEOUT_MS && pos.profitMultiplier < 0.95) {
         logger.info({ symbol: pos.symbol, mult: pos.profitMultiplier.toFixed(2), ageMs }, 'FAST EXIT — micro-rug');
         exits.push({ position: pos, reason: 'stop_loss' });
         continue;
@@ -500,7 +503,15 @@ export class Trader {
         }
       }
 
-      // 8) Timeout: close after 5 min if below 1.3x (keep capital moving faster)
+      // 8) Dead token: no trades for 20s and no profit — abandon
+      const tradeSilenceMs = Date.now() - pos.lastTradeTime;
+      if (tradeSilenceMs > 20_000 && pos.profitMultiplier < 1.03 && pos.partialStage === 0) {
+        logger.info({ symbol: pos.symbol, silenceSec: (tradeSilenceMs / 1000).toFixed(0), mult: pos.profitMultiplier.toFixed(2) }, 'DEAD TOKEN — no trades, exiting');
+        exits.push({ position: pos, reason: 'scalp_timeout' });
+        continue;
+      }
+
+      // 9) Timeout: close after 5 min if below 1.3x (keep capital moving faster)
       if (ageMs > 5 * 60 * 1000 && pos.profitMultiplier < 1.3) {
         exits.push({ position: pos, reason: 'timeout' });
       }

@@ -275,6 +275,27 @@ export class BotEngine {
       this.walletTracker.recordSell(trade.traderPublicKey, trade.mint, trade.solAmount);
     }
 
+    // Creator sell detection: if creator sells while we have position, emergency exit
+    const tokenEvent = this.tokenEvents.get(trade.mint);
+    if (trade.txType === 'sell' && tokenEvent && trade.traderPublicKey === tokenEvent.creator) {
+      const pos = this.trader.getOpenPositions().find(p => p.mint === trade.mint);
+      if (pos) {
+        logger.warn({ symbol: pos.symbol, creatorSellSOL: trade.solAmount.toFixed(3) }, 'CREATOR SELLING — emergency exit!');
+        this.trader.executeSell(pos, 'rug_detected');
+        return;
+      }
+    }
+
+    // Whale sell detection: if any single sell > 2 SOL while we have position, check carefully
+    if (trade.txType === 'sell' && trade.solAmount > 2.0) {
+      const pos = this.trader.getOpenPositions().find(p => p.mint === trade.mint);
+      if (pos && pos.partialStage === 0 && pos.profitMultiplier < 1.1) {
+        logger.warn({ symbol: pos.symbol, whaleSOL: trade.solAmount.toFixed(3), mult: pos.profitMultiplier.toFixed(2) }, 'WHALE DUMP — no profit, emergency exit');
+        this.trader.executeSell(pos, 'rug_detected');
+        return;
+      }
+    }
+
     // Check exits on every trade (critical for fast-moving stop losses)
     if (this.trader.getOpenPositions().some(p => p.mint === trade.mint)) {
       this.checkPositions();
@@ -396,12 +417,33 @@ export class BotEngine {
     }, `EVAL: ${decision.action.toUpperCase()}`);
 
     if (decision.action === 'buy') {
+      // MCap growth check: if MCap already 2x+ from first trade, we're late
+      const firstTrade = trades[0];
+      const latestTrade = trades[trades.length - 1];
+      if (firstTrade && latestTrade && firstTrade.marketCapSol > 0) {
+        const mcapGrowth = latestTrade.marketCapSol / firstTrade.marketCapSol;
+        if (mcapGrowth > 3.5) {
+          logger.info({ symbol: analysis.symbol, growth: mcapGrowth.toFixed(1), firstMcap: firstTrade.marketCapSol.toFixed(1), nowMcap: latestTrade.marketCapSol.toFixed(1) }, 'Too late — MCap already 3.5x from start');
+          return;
+        }
+      }
+
       // Buy pressure check: last 10 trades must have > 40% buys (only when enough data)
       const recentTrades = trades.slice(-10);
       const recentBuys = recentTrades.filter(t => t.txType === 'buy').length;
       if (recentTrades.length >= 6 && recentBuys < recentTrades.length * 0.4) {
         logger.info({ symbol: analysis.symbol, buys: recentBuys, total: recentTrades.length }, 'Weak buy pressure — skip');
         return;
+      }
+
+      // Last-trade momentum: at least 2 of last 3 trades must be buys
+      const last3 = trades.slice(-3);
+      if (last3.length >= 3) {
+        const last3Buys = last3.filter(t => t.txType === 'buy').length;
+        if (last3Buys < 2) {
+          logger.info({ symbol: analysis.symbol, last3Buys }, 'No recent buy momentum (need 2/3) — skip');
+          return;
+        }
       }
 
       // Price trend check: require upward momentum to enter
@@ -441,7 +483,7 @@ export class BotEngine {
 
       // Early phase: strong signal + minimum safety required (10s)
       if (phase === 'early') {
-        const strongSignal = decision.confidence >= 55
+        const strongSignal = decision.confidence >= 50
           && analysis.safetyScore >= 55
           && analysis.holderAnalysis.totalHolders >= 2
           && analysis.uniqueBuyers >= 1;
@@ -452,7 +494,7 @@ export class BotEngine {
         logger.info({ symbol: analysis.symbol, score: Math.round(decision.confidence), safety: analysis.safetyScore }, 'EARLY BUY — strong signal');
       }
 
-      // Full phase: require minimum holders + safety
+      // Full phase: require minimum holders + safety + momentum
       if (phase === 'full') {
         if (analysis.holderAnalysis.totalHolders < 2) {
           logger.info({ symbol: analysis.symbol, holders: analysis.holderAnalysis.totalHolders }, 'Too few holders — skipping');
@@ -460,6 +502,14 @@ export class BotEngine {
         }
         if (analysis.safetyScore < 50) {
           logger.info({ symbol: analysis.symbol, safety: analysis.safetyScore }, 'Safety too low — skipping');
+          return;
+        }
+        if (momentumResult.score < 40) {
+          logger.info({ symbol: analysis.symbol, momentum: momentumResult.score }, 'Momentum too weak — skipping');
+          return;
+        }
+        if (analysis.uniqueBuyers < 2) {
+          logger.info({ symbol: analysis.symbol, buyers: analysis.uniqueBuyers }, 'Too few unique buyers — skipping');
           return;
         }
       }

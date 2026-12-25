@@ -90,6 +90,7 @@ export interface Position {
   peakMultiplier: number;     // highest multiplier reached (for trailing stop)
   lowestMultiplier: number;   // lowest multiplier reached (for recovery detection)
   recovered: boolean;         // true if position dipped and recovered
+  lastTradeTime: number;      // timestamp of last trade for dead token detection
   entryTimestamp: number;
   status: 'open' | 'closed' | 'pending';
   partialSold: boolean;       // true if any partial sold

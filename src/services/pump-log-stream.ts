@@ -111,7 +111,7 @@ export class PumpLogStream extends EventEmitter {
 
     // Poll up to N tokens per cycle — urgent tokens first
     const isPremium = rpcManager.hasPremiumRpc();
-    const tokensPerCycle = isPremium ? 3 : 1;
+    const tokensPerCycle = isPremium ? 5 : 2;
     const tokensToPoll: WatchedToken[] = [];
 
     // Always poll urgent tokens first (open positions)
@@ -174,6 +174,15 @@ export class PumpLogStream extends EventEmitter {
     if (!watched.initialized) {
       watched.lastSignature = sigs[0].signature;
       watched.initialized = true;
+      // Process recent transactions immediately on first poll (don't skip)
+      if (sigs.length > 1) {
+        const recentSigs = sigs.slice(1, 4).reverse().filter(s => !s.err);
+        for (const sig of recentSigs) {
+          try {
+            await this.processTransaction(sig.signature, conn);
+          } catch { /* skip */ }
+        }
+      }
       return;
     }
 
